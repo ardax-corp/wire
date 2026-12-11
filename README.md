@@ -12,7 +12,15 @@ wire --graph dist    # what `dist` needs, as a tree
 wire -n app -p dev   # what would run, with [profile.dev]
 ```
 
-`coil wire …` and `spool wire …` will forward to it.
+`spool wire …` and `coil wire …` run it too. The Coil website documents
+it at `/docs/tools/wire`.
+
+## Install
+
+`spool setup` installs wire into `~/.coil/bin` beside coil, from this
+repository's release on the same channel (checked against `SHA256SUMS`),
+and `spool self-update` keeps it current; `spool setup --wire-only` adds it
+to an existing install. Or take `wire-<triple>` from the releases page.
 
 > Status: early, but complete for v1: recipes and built-in steps build
 > cached, in parallel, with an output store, `--strict`, `--watch`,
