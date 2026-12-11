@@ -1,0 +1,47 @@
+use tests::assert;
+use wire::vars::{expand, new_vars};
+
+test("expand replaces known variables") {
+    let v = new_vars();
+    v.set("out", "target");
+    assert!(expand("${out}/app", v)? == "target/app");
+}
+
+test("a later set replaces the value") {
+    let v = new_vars();
+    v.set("opt", "3");
+    v.set("opt", "0");
+    assert!(expand("-O ${opt}", v)? == "-O 0");
+}
+
+test("$$ is a literal dollar and a lone $ is kept") {
+    let v = new_vars();
+    assert!(expand("echo $$HOME $PATH", v)? == "echo $HOME $PATH");
+}
+
+test("an unknown variable is an error") {
+    let v = new_vars();
+    v.set("a", "1");
+    let failed = match expand("${b}", v) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e == "unknown variable `b` (set: a)",
+    };
+    assert!(failed);
+}
+
+test("an unclosed variable is an error") {
+    let v = new_vars();
+    let failed = match expand("${a", v) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    assert!(failed);
+}
+
+test("resolved expands values against earlier ones") {
+    let v = new_vars();
+    v.set("root", "build");
+    v.set("bin", "${root}/bin");
+    let r = v.resolved()?;
+    assert!(r.get("bin") == Option::Some("build/bin"));
+}

@@ -1,0 +1,126 @@
+// Variables: `${name}` in wire.toml strings.
+//
+// `[vars]` sets them, `[profile.NAME]` and `--set` override them, and a
+// value may use variables set before it. `$$` is a literal `$`. An unknown
+// variable is an error, never an empty string.
+use string::{format, to_bytes, from_bytes};
+use text::Joined;
+
+/// Variable values in the order they were first set.
+class Vars {
+    pub names: Vec<string>,
+    pub values: Vec<string>,
+}
+
+fn new_vars() -> Vars {
+    let n: Vec<string> = Vec::new();
+    let v: Vec<string> = Vec::new();
+    return new Vars(n, v);
+}
+
+impl Vars {
+    /// Set `name` (a later set replaces the value, keeping its place).
+    pub fn set(string name, string value) {
+        let i = 0;
+        while i < self.names.len() {
+            if self.names[i] == name {
+                self.values[i] = value;
+                return;
+            }
+            i = i + 1;
+        }
+        self.names.push(name);
+        self.values.push(value);
+    }
+
+    /// The value of `name`.
+    pub fn get(string name) -> Option<string> {
+        let i = 0;
+        while i < self.names.len() {
+            if self.names[i] == name {
+                return Option::Some(self.values[i]);
+            }
+            i = i + 1;
+        }
+        return Option::None;
+    }
+
+    /// Every value expanded against the variables before it (in set order),
+    /// so `out = "${root}/target"` works after `root`.
+    pub fn resolved() -> Result<Vars, string> {
+        let out = new_vars();
+        let i = 0;
+        while i < self.names.len() {
+            let v = match expand(self.values[i], out) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise format("variable `%s`: %s", self.names[i], e),
+            };
+            out.set(self.names[i], v);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+/// `s` with each `${name}` replaced by its value and `$$` by `$`.
+fn expand(string s, Vars vars) -> Result<string, string> {
+    let b = to_bytes(s);
+    let dollar = "$" as byte;
+    let open = "{" as byte;
+    let close = "}" as byte;
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c != dollar {
+            out.push(c);
+            i = i + 1;
+            continue;
+        }
+        if i + 1 < b.len() && b[i + 1] == dollar {
+            out.push(dollar);
+            i = i + 2;
+            continue;
+        }
+        if i + 1 < b.len() && b[i + 1] == open {
+            let j = i + 2;
+            while j < b.len() && b[j] != close {
+                j = j + 1;
+            }
+            if j >= b.len() {
+                raise "unclosed `${` (write `$$` for a literal `$`)";
+            }
+            let name_bytes: Vec<byte> = Vec::new();
+            let k = i + 2;
+            while k < j {
+                name_bytes.push(b[k]);
+                k = k + 1;
+            }
+            let name = from_bytes(name_bytes).unwrap_or("");
+            if name.len() == 0 {
+                raise "empty `${}`";
+            }
+            let value = match vars.get(name) {
+                Option::Some(v) => v,
+                Option::None => {
+                    if vars.names.len() == 0 {
+                        raise format("unknown variable `%s` (no [vars] are set)", name);
+                    }
+                    raise format("unknown variable `%s` (set: %s)", name, vars.names.join(", "));
+                },
+            };
+            let vb = to_bytes(value);
+            let m = 0;
+            while m < vb.len() {
+                out.push(vb[m]);
+                m = m + 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        // A lone `$` is kept as it is (`$HOME` in a shell command).
+        out.push(c);
+        i = i + 1;
+    }
+    return from_bytes(out).unwrap_or(s);
+}
