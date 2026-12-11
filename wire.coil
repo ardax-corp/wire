@@ -22,6 +22,13 @@ use wire::paths::find_upward;
 use wire::paths::parent;
 use wire::paths::join;
 use wire::version::wire_version;
+use wire::run::run_command;
+use wire::run::step_env;
+use wire::run::step_dir;
+use wire::run::clear_outputs;
+use wire::run::prepare_outputs;
+use wire::run::missing_outputs;
+use wire::run::CmdResult;
 
 /// Exit status: a bad command line or wire.toml.
 const EXIT_USAGE = 2;
@@ -43,6 +50,7 @@ fn cli() -> Command {
         .flag("graph", "g", "Print the dependency tree of the recipes (all roots when none named)")
         .flag("dot", "", "With --graph: print it as Graphviz dot")
         .flag("dry-run", "n", "Print what would run, in order, and run nothing")
+        .flag("keep-going", "k", "After a failure, build what does not depend on it")
         .flag("quiet", "q", "Print only failures")
         .flag("verbose", "v", "Print every step's command and output");
 }
@@ -264,23 +272,163 @@ fn run(Vec<string> argv) -> int {
             return EXIT_USAGE;
         },
     };
+    if m.flag("dry-run") {
+        let i = 0;
+        while i < order.len() {
+            if let Option::Some(r) = cfg.find(order[i]) {
+                say(format("[%i/%i] %s", i + 1, order.len(), r.name));
+                let lines = describe(r);
+                let j = 0;
+                while j < lines.len() {
+                    say(lines[j]);
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    return build(cfg, order, m.flag("keep-going"), verbosity(m));
+}
+
+/// -1 quiet, 0 normal, 1 verbose.
+fn verbosity(Matches m) -> int {
+    if m.flag("verbose") {
+        return 1;
+    }
+    if m.flag("quiet") {
+        return -1;
+    }
+    return 0;
+}
+
+/// Run `order` (needs first). A failed recipe stops the build, or with
+/// keep-going skips only the recipes that need it.
+fn build(Config cfg, Vec<string> order, bool keep_going, int verbose) -> int {
+    let failed: Vec<string> = Vec::new();
+    let skipped = 0;
+    let ran = 0;
     let i = 0;
     while i < order.len() {
-        if let Option::Some(r) = cfg.find(order[i]) {
-            say(format("[%i/%i] %s", i + 1, order.len(), r.name));
-            let lines = describe(r);
-            let j = 0;
-            while j < lines.len() {
-                say(lines[j]);
-                j = j + 1;
+        let r = match cfg.find(order[i]) {
+            Option::Some(r) => r,
+            Option::None => panic "build order names an unknown recipe",
+        };
+        let blocked = first_failed_need(r, failed);
+        if blocked.len() > 0 {
+            if verbose >= 0 {
+                say(
+                    format(
+                        "[%i/%i] %s  skipped (needs %s, which failed)",
+                        i + 1,
+                        order.len(),
+                        r.name,
+                        blocked,
+                    ),
+                );
             }
+            failed.push(r.name);
+            skipped = skipped + 1;
+            i = i + 1;
+            continue;
+        }
+        if verbose >= 0 {
+            say(format("[%i/%i] %s", i + 1, order.len(), r.name));
+        }
+        let err = run_recipe(cfg, r, verbose);
+        if err.len() > 0 {
+            warn(format("error: recipe `%s` failed: %s", r.name, err));
+            failed.push(r.name);
+            if !keep_going {
+                return EXIT_FAILED;
+            }
+        } else {
+            ran = ran + 1;
         }
         i = i + 1;
     }
-    if !m.flag("dry-run") {
-        warn("note: running steps is not implemented yet; this was a dry run (-n)");
+    if failed.len() > 0 {
+        warn(format("error: %i of %i recipes failed or were skipped", failed.len(), order.len()));
+        return EXIT_FAILED;
     }
+    let _ = skipped;
+    let _ = ran;
     return 0;
+}
+
+fn first_failed_need(Recipe r, Vec<string> failed) -> string {
+    let i = 0;
+    while i < r.needs.len() {
+        let j = 0;
+        while j < failed.len() {
+            if failed[j] == r.needs[i] {
+                return r.needs[i];
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Run one recipe's commands; "" on success, else why it failed.
+fn run_recipe(Config cfg, Recipe r, int verbose) -> string {
+    if r.uses.len() > 0 {
+        return format("built-in step `%s` is not available in this wire yet", r.uses);
+    }
+    if r.run.len() == 0 {
+        return "";
+    }
+    clear_outputs(cfg, r);
+    if let Result::Err(e) = prepare_outputs(cfg, r) {
+        return e;
+    }
+    let envs = step_env(cfg, r);
+    let dir = step_dir(cfg, r);
+    let i = 0;
+    while i < r.run.len() {
+        let cmd = r.run[i];
+        if verbose > 0 {
+            say("  $ " + cmd);
+        }
+        let res = run_command(cmd, r.shell, dir, envs, verbose <= 0);
+        if res.error.len() > 0 {
+            clear_outputs(cfg, r);
+            return res.error;
+        }
+        if res.status != 0 {
+            print_captured(res);
+            clear_outputs(cfg, r);
+            return format("`%s` exited with %i", cmd, res.status);
+        }
+        i = i + 1;
+    }
+    let missing = missing_outputs(cfg, r);
+    if missing.len() > 0 {
+        clear_outputs(cfg, r);
+        return format(
+            "it did not write its declared output%s %s",
+            plural(missing.len()),
+            missing.join(", "),
+        );
+    }
+    return "";
+}
+
+fn plural(int n) -> string {
+    if n == 1 {
+        return "";
+    }
+    return "s";
+}
+
+fn print_captured(CmdResult res) {
+    if res.stdout.len() > 0 {
+        warn(res.stdout.trim_end());
+    }
+    if res.stderr.len() > 0 {
+        warn(res.stderr.trim_end());
+    }
 }
 
 /// Recipes no other recipe needs: the tops of the graph, in file order.

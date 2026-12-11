@@ -124,6 +124,8 @@ class Config {
     pub vars: Vars,
     /// Host variables steps may see.
     pub env_pass: Vec<string>,
+    /// Whether `[env] pass` was given (else wire's default list applies).
+    pub env_pass_given: bool,
     /// Variables set for every step.
     pub env_set: Vec<(string, string)>,
     /// Recipes in file order.
@@ -512,6 +514,7 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
 
     // [env]
     let env_pass: Vec<string> = Vec::new();
+    let env_pass_given = false;
     let env_set: Vec<(string, string)> = Vec::new();
     if root.has("env") {
         let e = root.get("env");
@@ -522,6 +525,7 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
             let v = e.child(m);
             let kl = key_line(lines, line, k);
             if k == "pass" {
+                env_pass_given = true;
                 env_pass = match strings_of(v, "env.pass") {
                     Result::Ok(x) => x,
                     Result::Err(err) => raise at(path, kl, err),
@@ -578,7 +582,17 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
             m = m + 1;
         }
     }
-    let cfg = new Config(path, dir, default, vars, env_pass, env_set, recipes, profiles);
+    let cfg = new Config(
+        path,
+        dir,
+        default,
+        vars,
+        env_pass,
+        env_pass_given,
+        env_set,
+        recipes,
+        profiles,
+    );
     check_references(cfg, lines)?;
     return cfg;
 }

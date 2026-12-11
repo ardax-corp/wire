@@ -1,0 +1,49 @@
+use tests::assert;
+use wire::run::{split_words, argv_of};
+
+test("words split on whitespace") {
+    let w = split_words("coil  build\tsrc/main.coil")?;
+    assert!(w.len() == 3 && w[0] == "coil" && w[2] == "src/main.coil");
+}
+
+test("quotes keep spaces and are removed") {
+    let w = split_words("echo 'a b' \"c d\" e\\ f")?;
+    assert!(w.len() == 4);
+    assert!(w[1] == "a b" && w[2] == "c d" && w[3] == "e f");
+}
+
+test("adjacent quoted parts join one word") {
+    let w = split_words("--flag='x y'z")?;
+    assert!(w.len() == 1 && w[0] == "--flag=x yz");
+}
+
+test("double quotes take \\\" and \\\\") {
+    let w = split_words("say \"a \\\"b\\\" \\\\c\"")?;
+    assert!(w[1] == "a \"b\" \\c");
+}
+
+test("nothing else is special without a shell") {
+    let w = split_words("echo $HOME *.coil a|b")?;
+    assert!(w.len() == 4 && w[1] == "$HOME" && w[3] == "a|b");
+}
+
+test("an unclosed quote is an error") {
+    let failed = match split_words("echo 'oops") {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    assert!(failed);
+}
+
+test("shell = true hands the whole line to the shell") {
+    let a = argv_of("a | b", true)?;
+    assert!(a.len() == 3 && a[2] == "a | b");
+}
+
+test("an empty command is an error") {
+    let failed = match argv_of("   ", false) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    assert!(failed);
+}

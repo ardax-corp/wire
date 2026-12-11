@@ -48,4 +48,15 @@ printf '[recipe.a]\nneeds = ["b"]\n[recipe.b]\nneeds = ["a"]\n' > "$tmp/wire.tom
 check "cycle" 2 "a -> b -> a" -- -f "$tmp/wire.toml" a
 rm -rf "$tmp"
 
+# Running steps.
+cd "$fixtures/run"
+rm -rf build
+check "runs needs first and succeeds" 0 "[4/4] all" -- 
+if [[ "$(cat build/upper.txt 2>/dev/null)" == "GENERATED" ]]; then echo "ok   outputs written in order"; else echo "FAIL outputs written in order"; fail=1; fi
+check "a missing declared output fails" 1 "did not write its declared output" -- lies
+check "a failing command shows its output" 1 "to-stderr" -- bad
+check "keep-going skips dependents only" 1 "skipped (needs bad" -- -k after-bad all
+SECRET=leak check "steps see only allowed variables" 0 "" -- env
+rm -rf build
+
 exit "$fail"
