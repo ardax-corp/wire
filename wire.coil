@@ -59,7 +59,11 @@ use cli::progress::Bar;
 use cli::progress::bar;
 use cli::term::columns;
 use cli::term::stderr_is_tty;
-use wire::run::{StepResult, run_steps};
+use wire::run::StepResult;
+use wire::run::run_steps;
+use wire::builtins::FlagCache;
+use wire::builtins::new_flag_cache;
+use wire::builtins::run_builtin;
 
 /// Exit status: a bad command line or wire.toml.
 const EXIT_USAGE = 2;
@@ -75,6 +79,12 @@ fn cli() -> Command {
         .version(wire_version())
         .rest("recipes", "Recipes to build (default: [wire].default)", false)
         .option("profile", "p", "NAME", "Apply [profile.NAME] over [vars]")
+        .option(
+            "target",
+            "t",
+            "TRIPLE",
+            "Build coil.* steps for this target (recipes with `target` keep theirs)",
+        )
         .multi("set", "s", "KEY=VALUE", "Override one variable")
         .option("file", "f", "PATH", "Use this wire.toml (default: search upward from here)")
         .flag("list", "l", "List the recipes with their descriptions")
@@ -241,6 +251,7 @@ fn run(Vec<string> argv) -> int {
     };
     let opts = new_load_options();
     opts.profile = m.value_or("profile", "");
+    opts.target = m.value_or("target", "");
     opts.sets = match parse_sets(m.values("set")) {
         Result::Ok(s) => s,
         Result::Err(e) => {
@@ -428,9 +439,10 @@ fn assess(
     State st,
     StatMemo memo,
     HashMap<string, string> need_out,
+    FlagCache flags,
     bool forced,
 ) -> Result<(Vec<Dep>, string, Vec<string>), string> {
-    let deps = deps_of(cfg, r, memo, need_out)?;
+    let deps = deps_of(cfg, r, memo, need_out, flags)?;
     let key = key_of(wire_version(), deps);
     let reasons = stale_reasons(cfg, r, st, memo, deps, key, forced)?;
     return (deps, key, reasons);
@@ -442,6 +454,7 @@ fn plan(Config cfg, Vec<string> order, Vec<string> forced) -> Vec<Vec<string>> {
     let memo = load_memo(join(wire_dir(cfg), "stat"));
     let st = load_state(join(wire_dir(cfg), "state"));
     let need_out: HashMap<string, string> = HashMap::new();
+    let flags = new_flag_cache();
     let would: Vec<string> = Vec::new();
     let out: Vec<Vec<string>> = Vec::new();
     let i = 0;
@@ -452,7 +465,7 @@ fn plan(Config cfg, Vec<string> order, Vec<string> forced) -> Vec<Vec<string>> {
         };
         let reasons = needs_that_run(r, would);
         if reasons.len() == 0 {
-            match assess(cfg, r, st, memo, need_out, contains_name(forced, r.name)) {
+            match assess(cfg, r, st, memo, need_out, flags, contains_name(forced, r.name)) {
                 Result::Ok(x) => {
                     let (_, _, why) = x;
                     reasons = why;
@@ -778,6 +791,7 @@ fn schedule(
         i = i + 1;
     }
     let need_out: HashMap<string, string> = HashMap::new();
+    let flags = new_flag_cache();
     let done: Channel<(int, StepResult)> = channel(o.jobs + 1);
     let live = o.verbose > 0 && o.jobs == 1;
     let bar = progress_bar(n, columns(), o.progress);
@@ -834,7 +848,7 @@ fn schedule(
                 continue;
             }
             let label = format("[%i/%i] %s", i + 1, n, r.name);
-            match assess(cfg, r, st, memo, need_out, contains_name(forced, r.name)) {
+            match assess(cfg, r, st, memo, need_out, flags, contains_name(forced, r.name)) {
                 Result::Ok(x) => {
                     let (deps, key, reasons) = x;
                     if reasons.len() == 0 {
@@ -866,8 +880,13 @@ fn schedule(
                     running = running + 1;
                     let at = i;
                     let verbose = o.verbose > 0;
-                    let _ = s.spawn(fn () use (cfg, r, done, at, live, verbose) {
-                        let res = run_steps(cfg, r, live, verbose);
+                    let _ = s.spawn(fn () use (cfg, r, done, at, live, verbose, flags) {
+                        let res = new StepResult("", "");
+                        if r.uses.len() > 0 {
+                            res = run_builtin(cfg, r, flags, live, verbose);
+                        } else {
+                            res = run_steps(cfg, r, live, verbose);
+                        }
                         let _ = done.send((at, res));
                     });
                     bar.set_label(running_label(order, status));

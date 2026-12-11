@@ -263,6 +263,11 @@ fn run_command(
             return new CmdResult(-1, "", "", e);
         },
     };
+    return run_argv(argv, dir, envs, capture);
+}
+
+/// Run the program `argv[0]` with the arguments after it, as `run_command`.
+fn run_argv(Vec<string> argv, string dir, Vec<(string, string)> envs, bool capture) -> CmdResult {
     let c = Command::new(argv[0]);
     let i = 1;
     while i < argv.len() {
@@ -360,12 +365,6 @@ class StepResult {
 /// captured into the result's log. `verbose` adds the commands and the
 /// output of steps that succeeded.
 fn run_steps(Config cfg, Recipe r, bool live, bool verbose) -> StepResult {
-    if r.uses.len() > 0 {
-        return new StepResult(
-            format("built-in step `%s` is not available in this wire yet", r.uses),
-            "",
-        );
-    }
     if r.run.len() == 0 {
         return new StepResult("", "");
     }

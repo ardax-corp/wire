@@ -19,6 +19,8 @@ use wire::run::on_windows;
 use wire::paths::join;
 use wire::paths::is_absolute;
 use wire::sha256::sha256_hex;
+use wire::builtins::builtin_deps;
+use wire::builtins::FlagCache;
 
 /// The definition of `r` as text: every field that changes what it does.
 fn definition(Recipe r) -> string {
@@ -111,6 +113,7 @@ fn deps_of(
     Recipe r,
     StatMemo memo,
     HashMap<string, string> need_out,
+    FlagCache flags,
 ) -> Result<Vec<Dep>, string> {
     let deps: Vec<Dep> = Vec::new();
     deps.push(new Dep("def", "-", hash_text(definition(r))));
@@ -153,14 +156,32 @@ fn deps_of(
         i = i + 1;
     }
 
+    let extra = builtin_deps(cfg, r, memo, flags)?;
+    i = 0;
+    while i < extra.len() {
+        deps.push(extra[i]);
+        i = i + 1;
+    }
+
     let (files, missing) = expand_patterns(cfg.dir, r.inputs);
     if missing.len() > 0 {
         raise format("input %s does not exist", missing.join(", "));
     }
+    // Inputs a built-in already counted are not listed twice.
+    let listed: HashMap<string, bool> = HashMap::new();
+    i = 0;
+    while i < extra.len() {
+        if extra[i].kind == "in" {
+            let _ = listed.insert(extra[i].name, true);
+        }
+        i = i + 1;
+    }
     i = 0;
     while i < files.len() {
-        let h = memo.file_hash(join(cfg.dir, files[i]))?;
-        deps.push(new Dep("in", files[i], h));
+        if !listed.contains(files[i]) {
+            let h = memo.file_hash(join(cfg.dir, files[i]))?;
+            deps.push(new Dep("in", files[i], h));
+        }
         i = i + 1;
     }
     return deps;
