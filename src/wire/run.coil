@@ -1,0 +1,298 @@
+// Running a recipe's commands: argv splitting, the environment a step
+// sees, declared outputs before and after.
+use string::{format, to_bytes, from_bytes};
+use text::{Joined, Searchable, Text};
+use env::var;
+use io::fs::{exists, is_file, remove_file, create_dir_all};
+use process::{Command, Stdio, Output, ProcessError};
+use wire::config::Config;
+use wire::config::Recipe;
+use wire::paths::join;
+use wire::paths::parent;
+
+/// Host variables a step sees when `[env] pass` is not given: enough for
+/// programs to be found and run on Linux, macOS and Windows.
+fn default_pass() -> Vec<string> {
+    return [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "TERM",
+        "SystemRoot",
+        "SYSTEMROOT",
+        "ComSpec",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "COIL_HOME",
+    ];
+}
+
+/// Whether wire runs on Windows (commands go through `cmd /c` there).
+fn on_windows() -> bool {
+    return match var("OS") {
+        Result::Ok(v) => v == "Windows_NT",
+        Result::Err(_) => false,
+    };
+}
+
+/// Split a command into words the way a POSIX shell would, without
+/// running one: whitespace separates words, `'…'` keeps everything,
+/// `"…"` keeps everything but `\"` and `\\`, and `\` outside quotes
+/// escapes the next character. Nothing else is special: no `$`, globs,
+/// pipes or redirections (`shell = true` for those).
+fn split_words(string cmd) -> Result<Vec<string>, string> {
+    let b = to_bytes(cmd);
+    let words: Vec<string> = Vec::new();
+    let cur: Vec<byte> = Vec::new();
+    let in_word = false;
+    let sq = "'" as byte;
+    let dq = "\"" as byte;
+    let bs = "\\" as byte;
+    let i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == (" " as byte) || c == ("\t" as byte) || c == ("\n" as byte) || c == ("\r" as byte) {
+            if in_word {
+                words.push(from_bytes(cur).unwrap_or(""));
+                cur = Vec::new();
+                in_word = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        in_word = true;
+        if c == sq {
+            let j = i + 1;
+            while j < b.len() && b[j] != sq {
+                cur.push(b[j]);
+                j = j + 1;
+            }
+            if j >= b.len() {
+                raise format("unclosed ' in `%s`", cmd);
+            }
+            i = j + 1;
+            continue;
+        }
+        if c == dq {
+            let j = i + 1;
+            while j < b.len() && b[j] != dq {
+                if b[j] == bs && j + 1 < b.len() && (b[j + 1] == dq || b[j + 1] == bs) {
+                    cur.push(b[j + 1]);
+                    j = j + 2;
+                    continue;
+                }
+                cur.push(b[j]);
+                j = j + 1;
+            }
+            if j >= b.len() {
+                raise format("unclosed \" in `%s`", cmd);
+            }
+            i = j + 1;
+            continue;
+        }
+        if c == bs && i + 1 < b.len() {
+            cur.push(b[i + 1]);
+            i = i + 2;
+            continue;
+        }
+        cur.push(c);
+        i = i + 1;
+    }
+    if in_word {
+        words.push(from_bytes(cur).unwrap_or(""));
+    }
+    return words;
+}
+
+/// The argv a command runs as: its words, or the system shell given the
+/// whole line when `shell` is set.
+fn argv_of(string cmd, bool shell) -> Result<Vec<string>, string> {
+    if shell {
+        if on_windows() {
+            return ["cmd", "/c", cmd];
+        }
+        return ["sh", "-c", cmd];
+    }
+    let words = split_words(cmd)?;
+    if words.len() == 0 {
+        raise "an empty command";
+    }
+    return words;
+}
+
+/// The environment of a step: the allowed host variables, `[env] set`,
+/// then the recipe's own `env`, later ones winning.
+fn step_env(Config cfg, Recipe r) -> Vec<(string, string)> {
+    let out: Vec<(string, string)> = Vec::new();
+    let pass = cfg.env_pass;
+    if !cfg.env_pass_given {
+        pass = default_pass();
+    }
+    let i = 0;
+    while i < pass.len() {
+        if let Result::Ok(v) = var(pass[i]) {
+            out = put(out, pass[i], v);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < cfg.env_set.len() {
+        let (k, v) = cfg.env_set[i];
+        out = put(out, k, v);
+        i = i + 1;
+    }
+    i = 0;
+    while i < r.env.len() {
+        let (k, v) = r.env[i];
+        out = put(out, k, v);
+        i = i + 1;
+    }
+    out = put(out, "WIRE_RECIPE", r.name);
+    return out;
+}
+
+fn put(Vec<(string, string)> xs, string k, string v) -> Vec<(string, string)> {
+    let out: Vec<(string, string)> = Vec::new();
+    let i = 0;
+    while i < xs.len() {
+        let (a, _) = xs[i];
+        if a != k {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    out.push((k, v));
+    return out;
+}
+
+/// Where the recipe's commands run.
+fn step_dir(Config cfg, Recipe r) -> string {
+    if r.cwd.len() == 0 {
+        return cfg.dir;
+    }
+    return join(cfg.dir, r.cwd);
+}
+
+/// The declared outputs as paths from the wire.toml directory.
+fn output_paths(Config cfg, Recipe r) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < r.outputs.len() {
+        out.push(join(cfg.dir, r.outputs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Remove declared output files, so a failed or skipped write never
+/// leaves an old file that looks like a result. Directories are kept.
+fn clear_outputs(Config cfg, Recipe r) {
+    let paths = output_paths(cfg, r);
+    let i = 0;
+    while i < paths.len() {
+        if is_file(paths[i]).unwrap_or(false) {
+            let _ = remove_file(paths[i]);
+        }
+        i = i + 1;
+    }
+}
+
+/// Create the directories the declared outputs go into.
+fn prepare_outputs(Config cfg, Recipe r) -> Result<(), string> {
+    let paths = output_paths(cfg, r);
+    let i = 0;
+    while i < paths.len() {
+        let d = parent(paths[i]);
+        if d.len() > 0 {
+            if let Result::Err(e) = create_dir_all(d) {
+                raise format("cannot create %s: %v", d, e);
+            }
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+/// Declared outputs the step did not write.
+fn missing_outputs(Config cfg, Recipe r) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < r.outputs.len() {
+        if !exists(join(cfg.dir, r.outputs[i])).unwrap_or(false) {
+            out.push(r.outputs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// What running one command gave.
+class CmdResult {
+    /// The exit code, or -1 when the program did not start.
+    pub status: int,
+    /// Its standard output and error (empty when they were not captured).
+    pub stdout: string,
+    pub stderr: string,
+    /// Why it did not start, or "".
+    pub error: string,
+}
+
+/// Run one command. `capture` collects its output (printed by the caller
+/// only when it fails); otherwise it writes to wire's own streams.
+fn run_command(
+    string cmd,
+    bool shell,
+    string dir,
+    Vec<(string, string)> envs,
+    bool capture,
+) -> CmdResult {
+    let argv = match argv_of(cmd, shell) {
+        Result::Ok(a) => a,
+        Result::Err(e) => {
+            return new CmdResult(-1, "", "", e);
+        },
+    };
+    let c = Command::new(argv[0]);
+    let i = 1;
+    while i < argv.len() {
+        c.arg(argv[i]);
+        i = i + 1;
+    }
+    c.env_clear();
+    i = 0;
+    while i < envs.len() {
+        let (k, v) = envs[i];
+        c.env(k, v);
+        i = i + 1;
+    }
+    c.cwd(dir);
+    c.stdin(Stdio::Null);
+    if capture {
+        return match c.output() {
+            Result::Ok(o) => new CmdResult(o.status, o.stdout, o.stderr, ""),
+            Result::Err(e) => new CmdResult(-1, "", "", start_error(argv[0], e)),
+        };
+    }
+    return match c.status() {
+        Result::Ok(code) => new CmdResult(code, "", "", ""),
+        Result::Err(e) => new CmdResult(-1, "", "", start_error(argv[0], e)),
+    };
+}
+
+fn start_error(string program, ProcessError e) -> string {
+    return match e {
+        ProcessError::Spawn(io) => format(
+            "cannot run `%s`: %v (is it on the PATH wire passes to steps?)",
+            program,
+            io,
+        ),
+        ProcessError::Io(io) => format("`%s`: %v", program, io),
+    };
+}
