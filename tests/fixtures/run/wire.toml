@@ -1,0 +1,33 @@
+[wire]
+default = "all"
+
+[vars]
+out = "build"
+
+[recipe.gen]
+out = ["${out}/gen.txt"]
+run = ["sh -c 'echo generated > ${out}/gen.txt'"]
+
+[recipe.upper]
+needs = ["gen"]
+out = ["${out}/upper.txt"]
+shell = true
+run = "tr a-z A-Z < ${out}/gen.txt > ${out}/upper.txt"
+
+[recipe.env]
+env = { GREETING = "hi" }
+run = ["sh -c 'test \"$GREETING\" = hi && test -z \"$SECRET\" && test -n \"$PATH\"'"]
+
+[recipe.lies]
+out = ["${out}/never.txt"]
+run = "true"
+
+[recipe.bad]
+run = ["sh -c 'echo to-stdout; echo to-stderr >&2; exit 3'"]
+
+[recipe.after-bad]
+needs = ["bad"]
+run = "true"
+
+[recipe.all]
+needs = ["upper", "env"]
