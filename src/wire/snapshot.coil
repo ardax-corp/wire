@@ -1,0 +1,81 @@
+// What the project tree looks like, file by file (size and mtime), to find
+// writes a step did not declare (`--strict`) and changes to rebuild on
+// (`--watch`). `.git`, `.wire`, `.spool` and `.comptime` are left out.
+use string::format;
+use text::{Searchable, Text};
+use io::fs::metadata;
+use collections::map::HashMap;
+use collections::sort;
+use wire::glob::walk;
+use wire::paths::join;
+
+/// Every file under `dir` (relative path) with "SIZE MTIME".
+fn snapshot(string dir) -> HashMap<string, string> {
+    let out: HashMap<string, string> = HashMap::new();
+    let files = walk(dir, "", Vec::new());
+    let i = 0;
+    while i < files.len() {
+        let f = files[i];
+        if !f.starts_with(".comptime/") {
+            if let Result::Ok(m) = metadata(join(dir, f)) {
+                let _ = out.insert(f, format("%i %i", m.size, m.modified_unix));
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Whether `path` is one of `outputs` or under one.
+fn under_any(string path, Vec<string> outputs) -> bool {
+    let i = 0;
+    while i < outputs.len() {
+        let o = outputs[i];
+        while o.ends_with("/") {
+            o = o.slice(0, o.len() - 1).unwrap_or(o);
+        }
+        if o.starts_with("./") {
+            o = o.slice(2, o.len()).unwrap_or(o);
+        }
+        if path == o || path.starts_with(o + "/") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Files added, removed or changed between `before` and `after`, outside
+/// `outputs`; sorted, as "added PATH", "removed PATH", "changed PATH".
+fn differences(
+    HashMap<string, string> before,
+    HashMap<string, string> after,
+    Vec<string> outputs,
+) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let now = after.keys();
+    let i = 0;
+    while i < now.len() {
+        let p = now[i];
+        if !under_any(p, outputs) {
+            match before.get(p) {
+                Option::Some(v) => {
+                    if v != after.get_or(p, "") {
+                        out.push("changed " + p);
+                    }
+                },
+                Option::None => out.push("added " + p),
+            }
+        }
+        i = i + 1;
+    }
+    let then = before.keys();
+    i = 0;
+    while i < then.len() {
+        if !after.contains(then[i]) && !under_any(then[i], outputs) {
+            out.push("removed " + then[i]);
+        }
+        i = i + 1;
+    }
+    return sort(out);
+}

@@ -1,0 +1,275 @@
+// The output store, `.wire/cas/`: a copy of each recipe's outputs by
+// content, so going back to a state built before (switching branches and
+// back, undoing an edit) restores them instead of building them again.
+//
+//   cas/blobs/HASH   one file's bytes (copied: Coil has no hard links)
+//   cas/keys/KEY     the outputs a recipe key built: `out HASH`, then
+//                    `file HASH PATH` per file
+//
+// Files over 64 MiB are not stored unless the recipe says `cas = true`; a
+// recipe with `cas = false` is never stored. After a build the store is cut
+// back to `[wire] cas_limit_mb` (2048 by default), dropping the keys used
+// least recently first.
+use string::format;
+use text::{Searchable, Joined, Text};
+use io::fs::metadata;
+use io::fs::exists;
+use io::fs::is_dir;
+use io::fs::is_file;
+use io::fs::list_dir;
+use io::fs::copy;
+use io::fs::rename;
+use io::fs::remove_file;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use io::file::read_text;
+use io::file::write_text;
+use collections::sort;
+use collections::map::HashMap;
+use wire::config::Config;
+use wire::config::Recipe;
+use wire::cache::StatMemo;
+use wire::cache::fields;
+use wire::glob::files_of;
+use wire::paths::join;
+use wire::paths::parent;
+
+/// Files larger than this stay out of the store unless `cas = true`.
+const BIG = 67108864;
+
+fn cas_dir(Config cfg) -> string {
+    return join(join(cfg.dir, ".wire"), "cas");
+}
+
+fn manifest_path(Config cfg, string key) -> string {
+    return join(join(cas_dir(cfg), "keys"), key);
+}
+
+fn blob_path(Config cfg, string hash) -> string {
+    return join(join(cas_dir(cfg), "blobs"), hash);
+}
+
+/// Whether `r`'s outputs go in the store at all.
+fn stores(Config cfg, Recipe r) -> bool {
+    return cfg.cas_limit_mb > 0 && r.cas != 0 && r.outputs.len() > 0;
+}
+
+/// Keep `r`'s outputs (built with `key`, hashing to `out`) in the store.
+/// A file too big to keep means the key is not kept either.
+fn store_outputs(
+    Config cfg,
+    Recipe r,
+    string key,
+    string out,
+    StatMemo memo,
+) -> Result<(), string> {
+    if !stores(cfg, r) {
+        return;
+    }
+    let lines: Vec<string> = Vec::new();
+    lines.push("wire-cas 1");
+    lines.push("out " + out);
+    let i = 0;
+    while i < r.outputs.len() {
+        let files = files_of(cfg.dir, r.outputs[i]);
+        let j = 0;
+        while j < files.len() {
+            let full = join(cfg.dir, files[j]);
+            let size = match metadata(full) {
+                Result::Ok(m) => m.size,
+                Result::Err(_) => {
+                    return;
+                },
+            };
+            if size > BIG && r.cas != 1 {
+                return;
+            }
+            let h = memo.file_hash(full)?;
+            let blob = blob_path(cfg, h);
+            if !exists(blob).unwrap_or(false) {
+                let _ = create_dir_all(parent(blob));
+                let tmp = blob + ".tmp";
+                if let Result::Err(e) = copy(full, tmp) {
+                    raise format("cannot keep %s in the store: %v", files[j], e);
+                }
+                if let Result::Err(e) = rename(tmp, blob) {
+                    raise format("cannot keep %s in the store: %v", files[j], e);
+                }
+            }
+            lines.push(format("file %s %s", h, files[j]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let path = manifest_path(cfg, key);
+    let _ = create_dir_all(parent(path));
+    if let Result::Err(e) = write_text(path, lines.join("\n") + "\n") {
+        raise format("cannot write %s: %v", path, e);
+    }
+    return;
+}
+
+/// What the store holds for `key`: the output hash and (hash, path) per
+/// file; none when it holds nothing, or a blob is gone.
+fn stored(Config cfg, string key) -> Option<(string, Vec<(string, string)>)> {
+    let text = match read_text(manifest_path(cfg, key)) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return Option::None;
+        },
+    };
+    let lines = text.split("\n");
+    if lines.len() < 2 || lines[0] != "wire-cas 1" || !lines[1].starts_with("out ") {
+        return Option::None;
+    }
+    let out = lines[1].slice(4, lines[1].len()).unwrap_or("");
+    let files: Vec<(string, string)> = Vec::new();
+    let i = 2;
+    while i < lines.len() {
+        if lines[i].starts_with("file ") {
+            let f = fields(lines[i], 3);
+            if f.len() != 3 || !is_file(blob_path(cfg, f[1])).unwrap_or(false) {
+                return Option::None;
+            }
+            files.push((f[1], f[2]));
+        }
+        i = i + 1;
+    }
+    return Option::Some((out, files));
+}
+
+/// Put back the outputs `key` built, from the store; the output hash when
+/// it did, "" when the store does not have them.
+fn restore(Config cfg, Recipe r, string key) -> Result<string, string> {
+    if !stores(cfg, r) {
+        return "";
+    }
+    let (out, files) = match stored(cfg, key) {
+        Option::Some(x) => x,
+        Option::None => {
+            return "";
+        },
+    };
+    // Clear what is there now, directories included.
+    let i = 0;
+    while i < r.outputs.len() {
+        let full = join(cfg.dir, r.outputs[i]);
+        if is_dir(full).unwrap_or(false) {
+            let _ = remove_dir_all(full);
+        } else if is_file(full).unwrap_or(false) {
+            let _ = remove_file(full);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < files.len() {
+        let (h, rel) = files[i];
+        let full = join(cfg.dir, rel);
+        let _ = create_dir_all(parent(full));
+        if let Result::Err(e) = copy(blob_path(cfg, h), full) {
+            raise format("cannot restore %s from the store: %v", rel, e);
+        }
+        i = i + 1;
+    }
+    // Rewriting the key's file marks it used, for the size limit.
+    if let Result::Ok(text) = read_text(manifest_path(cfg, key)) {
+        let _ = write_text(manifest_path(cfg, key), text);
+    }
+    return out;
+}
+
+/// Cut the store back to `[wire] cas_limit_mb`: keep the keys used most
+/// recently while their files fit, drop the others and every blob no kept
+/// key names.
+fn trim_store(Config cfg) {
+    let keys_dir = join(cas_dir(cfg), "keys");
+    let blobs_dir = join(cas_dir(cfg), "blobs");
+    let names = match list_dir(keys_dir) {
+        Result::Ok(n) => n,
+        Result::Err(_) => {
+            return;
+        },
+    };
+    // Newest first: "MTIME KEY", sorted, read backwards.
+    let stamped: Vec<string> = Vec::new();
+    let i = 0;
+    while i < names.len() {
+        let m = metadata(join(keys_dir, names[i]));
+        if let Result::Ok(md) = m {
+            stamped.push(zero_pad(md.modified_unix, 20) + " " + names[i]);
+        }
+        i = i + 1;
+    }
+    stamped = sort(stamped);
+    let limit = cfg.cas_limit_mb * 1048576;
+    let total = 0;
+    let kept: HashMap<string, bool> = HashMap::new();
+    let full = false;
+    i = stamped.len() - 1;
+    while i >= 0 {
+        let key = fields(stamped[i], 2)[1];
+        let blobs = blobs_of(cfg, key);
+        let size = 0;
+        let j = 0;
+        while j < blobs.len() {
+            if !kept.contains(blobs[j]) {
+                size = size + blob_size(cfg, blobs[j]);
+            }
+            j = j + 1;
+        }
+        if !full && total + size <= limit {
+            total = total + size;
+            j = 0;
+            while j < blobs.len() {
+                let _ = kept.insert(blobs[j], true);
+                j = j + 1;
+            }
+        } else {
+            full = true;
+            let _ = remove_file(join(keys_dir, key));
+        }
+        i = i - 1;
+    }
+    let all = match list_dir(blobs_dir) {
+        Result::Ok(n) => n,
+        Result::Err(_) => {
+            return;
+        },
+    };
+    i = 0;
+    while i < all.len() {
+        if !kept.contains(all[i]) {
+            let _ = remove_file(join(blobs_dir, all[i]));
+        }
+        i = i + 1;
+    }
+}
+
+fn blobs_of(Config cfg, string key) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    if let Option::Some(x) = stored(cfg, key) {
+        let (_, files) = x;
+        let i = 0;
+        while i < files.len() {
+            let (h, _) = files[i];
+            out.push(h);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn blob_size(Config cfg, string hash) -> int {
+    return match metadata(blob_path(cfg, hash)) {
+        Result::Ok(m) => m.size,
+        Result::Err(_) => 0,
+    };
+}
+
+fn zero_pad(int n, int width) -> string {
+    let s = format("%i", n);
+    while s.len() < width {
+        s = "0" + s;
+    }
+    return s;
+}

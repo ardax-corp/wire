@@ -161,6 +161,49 @@ check "a wrong sha256 fails" 1 "not the 00 wire.toml expects" -- bad-sum
 cd "$root"
 rm -rf "$tmp"
 
+# The output store, --strict, --names, --completions.
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/src"
+cat > "$tmp/wire.toml" <<'TOML'
+[wire]
+cas_limit_mb = 1
+
+[recipe.gen]
+in = ["src/*.txt"]
+out = ["build/gen.txt"]
+shell = true
+run = "mkdir -p build && cat src/*.txt > build/gen.txt && echo ran >> runs.log"
+
+[recipe.big]
+in = ["src/*.txt"]
+out = ["build/big.bin"]
+shell = true
+run = "mkdir -p build && head -c 700000 /dev/urandom > build/big.bin"
+
+[recipe.sneaky]
+out = ["build/s.txt"]
+shell = true
+run = "mkdir -p build && echo s > build/s.txt && echo x > stray.txt"
+TOML
+cd "$tmp"
+echo one > src/a.txt
+check "store: first build" 0 "1 ran" -- gen
+echo two > src/a.txt
+check "store: changed input builds" 0 "1 ran" -- gen
+echo one > src/a.txt
+check "store: going back restores" 0 "restored from the store" -- gen
+[[ "$(cat build/gen.txt)" == "one" && "$(wc -l < runs.log)" -eq 2 ]] && echo "ok   restored output is the old one, without running" || { echo "FAIL restored output is the old one, without running"; fail=1; }
+check "store: big outputs" 0 "1 ran" -- big
+echo three > src/a.txt
+check "store: big outputs again" 0 "1 ran" -- big
+blobs=$(find .wire/cas/blobs -type f | xargs -r du -cb | tail -1 | cut -f1)
+(( ${blobs:-0} <= 1048576 )) && echo "ok   the store stays under cas_limit_mb" || { echo "FAIL the store holds $blobs bytes"; fail=1; }
+check "--strict catches undeclared writes" 1 "wrote outside its \`out\`: added stray.txt" -- --strict sneaky
+check "--names lists recipes" 0 "sneaky" -- --names
+out="$("$wire" --completions bash)"; bash -n <<<"$out" && echo "ok   bash completion parses" || { echo "FAIL bash completion parses"; fail=1; }
+cd "$root"
+rm -rf "$tmp"
+
 # coil.* steps, with the spool that has `spool flags`.
 spool_bin="${SPOOL:-spool}"
 tmp="$(mktemp -d)"
@@ -185,6 +228,9 @@ TOML
   SPOOL="$spool_bin" check "and are cached" 0 "nothing to do" --
   echo "// touched" >> src/main.coil
   SPOOL="$spool_bin" check "a source change rebuilds" 0 "input changed: src/main.coil" -- --why app
+  mv wire.toml wire.toml.mine
+  check "--init writes a wire.toml from coil.toml" 0 "wrote wire.toml" -- --init
+  SPOOL="$spool_bin" check "and it builds" 0 "[3/3] all" --
   cd "$root"
 else
   echo "skip coil.* steps: $spool_bin has no \`spool flags\` yet"
