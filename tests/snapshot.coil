@@ -1,0 +1,25 @@
+use tests::assert;
+use collections::map::HashMap;
+use wire::snapshot::{differences, under_any};
+
+test("differences leave out declared outputs") {
+    let a: HashMap<string, string> = HashMap::new();
+    let _ = a.insert("src/a.coil", "1 10");
+    let _ = a.insert("gone.txt", "1 10");
+    let _ = a.insert("build/x", "1 10");
+    let b: HashMap<string, string> = HashMap::new();
+    let _ = b.insert("src/a.coil", "2 11");
+    let _ = b.insert("new.txt", "1 12");
+    let _ = b.insert("build/y", "1 12");
+    let d = differences(a, b, Vec::from(["build/"]));
+    assert!(d.len() == 3);
+    assert!(d[0] == "added new.txt");
+    assert!(d[1] == "changed src/a.coil");
+    assert!(d[2] == "removed gone.txt");
+}
+
+test("outputs cover the paths under them") {
+    assert!(under_any("build/a/b", Vec::from(["build"])));
+    assert!(under_any("out.txt", Vec::from(["./out.txt"])));
+    assert!(!under_any("buildx/a", Vec::from(["build"])));
+}
