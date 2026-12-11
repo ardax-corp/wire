@@ -50,13 +50,52 @@ rm -rf "$tmp"
 
 # Running steps.
 cd "$fixtures/run"
-rm -rf build
+rm -rf build .wire
 check "runs needs first and succeeds" 0 "[4/4] all" -- 
 if [[ "$(cat build/upper.txt 2>/dev/null)" == "GENERATED" ]]; then echo "ok   outputs written in order"; else echo "FAIL outputs written in order"; fail=1; fi
 check "a missing declared output fails" 1 "did not write its declared output" -- lies
 check "a failing command shows its output" 1 "to-stderr" -- bad
 check "keep-going skips dependents only" 1 "skipped (needs bad" -- -k after-bad all
 SECRET=leak check "steps see only allowed variables" 0 "" -- env
-rm -rf build
+rm -rf build .wire
+
+# Caching: only what changed runs again.
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/src"
+cat > "$tmp/wire.toml" <<'TOML'
+[wire]
+default = "count"
+
+[recipe.gen]
+in = ["src/*.txt"]
+out = ["build/gen.txt"]
+shell = true
+run = "mkdir -p build && cat src/*.txt | sort > build/gen.txt"
+
+[recipe.count]
+needs = ["gen"]
+in = ["build/gen.txt"]
+out = ["build/count.txt"]
+shell = true
+run = "wc -l < build/gen.txt > build/count.txt"
+TOML
+printf 'b\n' > "$tmp/src/a.txt"; printf 'a\n' > "$tmp/src/b.txt"
+cd "$tmp"
+check "first build runs everything" 0 "2 ran, 0 up to date" --
+check "second build runs nothing" 0 "nothing to do, 2 up to date" --
+check "dry run says up to date" 0 "[2/2] count  up to date" -- -n
+printf 'a\n' > src/a.txt; printf 'b\n' > src/b.txt
+check "why names the changed input" 0 "input changed: src/a.txt" -- --why gen
+check "same output stops the rebuild" 0 "1 ran, 1 up to date" --
+echo c > src/c.txt
+check "a new input is noticed" 0 "input added: src/c.txt" -- --why gen
+check "and everything downstream runs" 0 "2 ran, 0 up to date" --
+rm build/count.txt
+check "a removed output is rebuilt" 0 "output missing: build/count.txt" -- --why count
+check "-B rebuilds the named recipe" 0 "1 ran, 1 up to date" -- -B count
+check "clean removes outputs" 0 "removed 2 outputs" -- --clean
+if [[ ! -e build/gen.txt && ! -e .wire ]]; then echo "ok   clean leaves no outputs or state"; else echo "FAIL clean leaves no outputs or state"; fail=1; fi
+cd "$root"
+rm -rf "$tmp"
 
 exit "$fail"

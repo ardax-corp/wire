@@ -29,6 +29,22 @@ use wire::run::clear_outputs;
 use wire::run::prepare_outputs;
 use wire::run::missing_outputs;
 use wire::run::CmdResult;
+use wire::run::output_paths;
+use wire::cache::StatMemo;
+use wire::cache::State;
+use wire::cache::Entry;
+use wire::cache::Dep;
+use wire::cache::load_memo;
+use wire::cache::save_memo;
+use wire::cache::load_state;
+use wire::cache::save_state;
+use wire::cache::key_of;
+use wire::cache::changes;
+use wire::keys::deps_of;
+use wire::keys::outputs_hash;
+use wire::keys::always_runs;
+use collections::map::HashMap;
+use io::fs::{exists, is_dir, is_file, remove_file, remove_dir_all};
 
 /// Exit status: a bad command line or wire.toml.
 const EXIT_USAGE = 2;
@@ -49,7 +65,10 @@ fn cli() -> Command {
         .flag("list", "l", "List the recipes with their descriptions")
         .flag("graph", "g", "Print the dependency tree of the recipes (all roots when none named)")
         .flag("dot", "", "With --graph: print it as Graphviz dot")
-        .flag("dry-run", "n", "Print what would run, in order, and run nothing")
+        .flag("dry-run", "n", "Print what would run and why, in order, and run nothing")
+        .option("why", "", "RECIPE", "Explain why RECIPE would run, or that it is up to date")
+        .flag("rebuild", "B", "Build the named recipes even when they are up to date")
+        .flag("clean", "", "Remove the named recipes' outputs (all, and .wire/, when none named)")
         .flag("keep-going", "k", "After a failure, build what does not depend on it")
         .flag("quiet", "q", "Print only failures")
         .flag("verbose", "v", "Print every step's command and output");
@@ -258,6 +277,13 @@ fn run(Vec<string> argv) -> int {
         return 0;
     }
 
+    if m.flag("clean") {
+        return clean(cfg, m.values("recipes"), verbosity(m));
+    }
+    if let Option::Some(name) = m.value("why") {
+        return why(cfg, name);
+    }
+
     let wanted = match requested(cfg, m) {
         Result::Ok(w) => w,
         Result::Err(e) => {
@@ -272,23 +298,14 @@ fn run(Vec<string> argv) -> int {
             return EXIT_USAGE;
         },
     };
-    if m.flag("dry-run") {
-        let i = 0;
-        while i < order.len() {
-            if let Option::Some(r) = cfg.find(order[i]) {
-                say(format("[%i/%i] %s", i + 1, order.len(), r.name));
-                let lines = describe(r);
-                let j = 0;
-                while j < lines.len() {
-                    say(lines[j]);
-                    j = j + 1;
-                }
-            }
-            i = i + 1;
-        }
-        return 0;
+    let forced: Vec<string> = Vec::new();
+    if m.flag("rebuild") {
+        forced = wanted;
     }
-    return build(cfg, order, m.flag("keep-going"), verbosity(m));
+    if m.flag("dry-run") {
+        return dry_run(cfg, order, forced);
+    }
+    return build(cfg, order, forced, m.flag("keep-going"), verbosity(m));
 }
 
 /// -1 quiet, 0 normal, 1 verbose.
@@ -302,40 +319,379 @@ fn verbosity(Matches m) -> int {
     return 0;
 }
 
-/// Run `order` (needs first). A failed recipe stops the build, or with
-/// keep-going skips only the recipes that need it.
-fn build(Config cfg, Vec<string> order, bool keep_going, int verbose) -> int {
-    let failed: Vec<string> = Vec::new();
-    let skipped = 0;
-    let ran = 0;
+/// The `.wire` directory of `cfg`.
+fn wire_dir(Config cfg) -> string {
+    return join(cfg.dir, ".wire");
+}
+
+fn contains_name(Vec<string> xs, string x) -> bool {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Why `r` must run, given the facts its key is made from now; none when
+/// it is up to date.
+fn stale_reasons(
+    Config cfg,
+    Recipe r,
+    State st,
+    StatMemo memo,
+    Vec<Dep> deps,
+    string key,
+    bool forced,
+) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    if forced {
+        out.push("asked to rebuild (-B)");
+        return out;
+    }
+    if always_runs(r) {
+        if r.always {
+            out.push("always = true");
+        } else {
+            out.push("it has no `in` or `out`, so it runs every time");
+        }
+        return out;
+    }
+    let e = match st.get(r.name) {
+        Option::Some(e) => e,
+        Option::None => {
+            out.push("never built");
+            return out;
+        },
+    };
+    if e.key != key {
+        out = changes(e.deps, deps);
+        if out.len() == 0 {
+            out.push("built by another wire version");
+        }
+        return out;
+    }
+    let paths = output_paths(cfg, r);
+    let i = 0;
+    while i < paths.len() {
+        if !exists(paths[i]).unwrap_or(false) {
+            out.push("output missing: " + r.outputs[i]);
+        }
+        i = i + 1;
+    }
+    if out.len() > 0 {
+        return out;
+    }
+    if outputs_hash(cfg, r, memo, key)? != e.out {
+        out.push("an output was changed or removed since it was built");
+    }
+    return out;
+}
+
+/// The facts `r`'s key is made from, the key, and why it must run (none
+/// when it is up to date).
+fn assess(
+    Config cfg,
+    Recipe r,
+    State st,
+    StatMemo memo,
+    HashMap<string, string> need_out,
+    bool forced,
+) -> Result<(Vec<Dep>, string, Vec<string>), string> {
+    let deps = deps_of(cfg, r, memo, need_out)?;
+    let key = key_of(wire_version(), deps);
+    let reasons = stale_reasons(cfg, r, st, memo, deps, key, forced)?;
+    return (deps, key, reasons);
+}
+
+/// What happens to each recipe of `order`: "" when up to date, else the
+/// reasons it would run. Needs that would run make their dependents run.
+fn plan(Config cfg, Vec<string> order, Vec<string> forced) -> Vec<Vec<string>> {
+    let memo = load_memo(join(wire_dir(cfg), "stat"));
+    let st = load_state(join(wire_dir(cfg), "state"));
+    let need_out: HashMap<string, string> = HashMap::new();
+    let would: Vec<string> = Vec::new();
+    let out: Vec<Vec<string>> = Vec::new();
     let i = 0;
     while i < order.len() {
         let r = match cfg.find(order[i]) {
             Option::Some(r) => r,
             Option::None => panic "build order names an unknown recipe",
         };
-        let blocked = first_failed_need(r, failed);
-        if blocked.len() > 0 {
-            if verbose >= 0 {
+        let reasons = needs_that_run(r, would);
+        if reasons.len() == 0 {
+            match assess(cfg, r, st, memo, need_out, contains_name(forced, r.name)) {
+                Result::Ok(x) => {
+                    let (_, _, why) = x;
+                    reasons = why;
+                    if reasons.len() == 0 {
+                        if let Option::Some(e) = st.get(r.name) {
+                            let _ = need_out.insert(r.name, e.out);
+                        }
+                    }
+                },
+                Result::Err(e) => {
+                    reasons = one_line(e);
+                },
+            }
+        }
+        if reasons.len() > 0 {
+            would.push(r.name);
+        }
+        out.push(reasons);
+        i = i + 1;
+    }
+    let _ = save_memo(memo, join(wire_dir(cfg), "stat"));
+    return out;
+}
+
+/// Reasons `r` runs because recipes it needs would run.
+fn needs_that_run(Recipe r, Vec<string> would) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let j = 0;
+    while j < r.needs.len() {
+        if contains_name(would, r.needs[j]) {
+            out.push(format("needs `%s`, which would run", r.needs[j]));
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn one_line(string s) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    out.push(s);
+    return out;
+}
+
+/// `wire -n`: each recipe in order, up to date or why it would run, and
+/// what it would do.
+fn dry_run(Config cfg, Vec<string> order, Vec<string> forced) -> int {
+    let reasons = plan(cfg, order, forced);
+    let i = 0;
+    while i < order.len() {
+        if let Option::Some(r) = cfg.find(order[i]) {
+            if reasons[i].len() == 0 {
+                say(format("[%i/%i] %s  up to date", i + 1, order.len(), r.name));
+            } else {
                 say(
                     format(
-                        "[%i/%i] %s  skipped (needs %s, which failed)",
+                        "[%i/%i] %s  would run: %s",
                         i + 1,
                         order.len(),
                         r.name,
-                        blocked,
+                        reasons[i].join("; "),
                     ),
                 );
+                let lines = describe(r);
+                let j = 0;
+                while j < lines.len() {
+                    say(lines[j]);
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// `wire --why NAME`.
+fn why(Config cfg, string name) -> int {
+    let order = match build_order(cfg, [name]) {
+        Result::Ok(o) => o,
+        Result::Err(e) => {
+            warn("error: " + e);
+            return EXIT_USAGE;
+        },
+    };
+    let none: Vec<string> = Vec::new();
+    let reasons = plan(cfg, order, none);
+    let mine = reasons[reasons.len() - 1];
+    if mine.len() == 0 {
+        say(format("%s is up to date", name));
+        return 0;
+    }
+    say(format("%s would run:", name));
+    let i = 0;
+    while i < mine.len() {
+        say("  - " + mine[i]);
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Whether removing `rel` (a declared output) stays inside the wire.toml
+/// directory.
+fn safe_to_remove(string rel) -> bool {
+    if rel.len() == 0 || rel.starts_with("/") || rel.starts_with("\\") || rel.contains(":") {
+        return false;
+    }
+    let parts = rel.split("/");
+    let i = 0;
+    while i < parts.len() {
+        if parts[i] == ".." {
+            return false;
+        }
+        i = i + 1;
+    }
+    return rel != "." && rel != "./";
+}
+
+/// `wire --clean [RECIPE...]`: remove declared outputs and what wire
+/// remembers of those recipes; everything under `.wire` when none named.
+fn clean(Config cfg, Vec<string> names, int verbose) -> int {
+    let all = names.len() == 0;
+    if all {
+        names = cfg.names();
+    }
+    let st = load_state(join(wire_dir(cfg), "state"));
+    let removed = 0;
+    let i = 0;
+    while i < names.len() {
+        let r = match cfg.find(names[i]) {
+            Option::Some(r) => r,
+            Option::None => {
+                warn(format("error: no recipe `%s` (wire --list shows them)", names[i]));
+                return EXIT_USAGE;
+            },
+        };
+        let j = 0;
+        while j < r.outputs.len() {
+            let rel = r.outputs[j];
+            let full = join(cfg.dir, rel);
+            if !safe_to_remove(rel) {
+                warn(format("wire: left %s alone: it is outside %s", rel, cfg.dir));
+            } else if is_dir(full).unwrap_or(false) {
+                if let Result::Ok(_) = remove_dir_all(full) {
+                    removed = removed + 1;
+                    if verbose > 0 {
+                        say("removed " + rel + "/");
+                    }
+                }
+            } else if is_file(full).unwrap_or(false) {
+                if let Result::Ok(_) = remove_file(full) {
+                    removed = removed + 1;
+                    if verbose > 0 {
+                        say("removed " + rel);
+                    }
+                }
+            }
+            j = j + 1;
+        }
+        st.forget(r.name);
+        i = i + 1;
+    }
+    if all {
+        let _ = remove_dir_all(wire_dir(cfg));
+    } else if let Result::Err(e) = save_state(st, join(wire_dir(cfg), "state")) {
+        warn("error: " + e);
+        return EXIT_FAILED;
+    }
+    if verbose >= 0 {
+        say(format("wire: removed %i output%s", removed, plural(removed)));
+    }
+    return 0;
+}
+
+/// Run `order` (needs first), skipping recipes that are up to date. A
+/// failed recipe stops the build, or with keep-going skips only the
+/// recipes that need it.
+fn build(Config cfg, Vec<string> order, Vec<string> forced, bool keep_going, int verbose) -> int {
+    let memo = load_memo(join(wire_dir(cfg), "stat"));
+    let st = load_state(join(wire_dir(cfg), "state"));
+    let code = build_with(cfg, order, forced, keep_going, verbose, memo, st);
+    if let Result::Err(e) = save_memo(memo, join(wire_dir(cfg), "stat")) {
+        warn("wire: " + e);
+    }
+    if let Result::Err(e) = save_state(st, join(wire_dir(cfg), "state")) {
+        warn("error: " + e);
+        return EXIT_FAILED;
+    }
+    return code;
+}
+
+fn build_with(
+    Config cfg,
+    Vec<string> order,
+    Vec<string> forced,
+    bool keep_going,
+    int verbose,
+    StatMemo memo,
+    State st,
+) -> int {
+    let failed: Vec<string> = Vec::new();
+    let need_out: HashMap<string, string> = HashMap::new();
+    let ran = 0;
+    let fresh = 0;
+    let i = 0;
+    while i < order.len() {
+        let r = match cfg.find(order[i]) {
+            Option::Some(r) => r,
+            Option::None => panic "build order names an unknown recipe",
+        };
+        let label = format("[%i/%i] %s", i + 1, order.len(), r.name);
+        let blocked = first_failed_need(r, failed);
+        if blocked.len() > 0 {
+            if verbose >= 0 {
+                say(format("%s  skipped (needs %s, which failed)", label, blocked));
             }
             failed.push(r.name);
-            skipped = skipped + 1;
             i = i + 1;
             continue;
         }
-        if verbose >= 0 {
-            say(format("[%i/%i] %s", i + 1, order.len(), r.name));
+        let err = "";
+        let deps: Vec<Dep> = Vec::new();
+        let key = "";
+        let reasons: Vec<string> = Vec::new();
+        match assess(cfg, r, st, memo, need_out, contains_name(forced, r.name)) {
+            Result::Ok(x) => {
+                let (d, k, why) = x;
+                deps = d;
+                key = k;
+                reasons = why;
+            },
+            Result::Err(e) => {
+                err = e;
+            },
         }
-        let err = run_recipe(cfg, r, verbose);
+        if err.len() == 0 && reasons.len() == 0 {
+            if let Option::Some(e) = st.get(r.name) {
+                let _ = need_out.insert(r.name, e.out);
+            }
+            if verbose > 0 {
+                say(label + "  up to date");
+            }
+            fresh = fresh + 1;
+            i = i + 1;
+            continue;
+        }
+        if err.len() == 0 {
+            if verbose >= 0 {
+                say(label);
+            }
+            if verbose > 0 {
+                say("  because: " + reasons.join("; "));
+            }
+            st.forget(r.name);
+            err = run_recipe(cfg, r, verbose);
+        }
+        if err.len() == 0 {
+            match outputs_hash(cfg, r, memo, key) {
+                Result::Ok(h) => {
+                    let _ = need_out.insert(r.name, h);
+                    st.put(new Entry(r.name, key, h, deps));
+                    if let Result::Err(e) = save_state(st, join(wire_dir(cfg), "state")) {
+                        warn("wire: " + e);
+                    }
+                },
+                Result::Err(e) => {
+                    err = e;
+                },
+            }
+        }
         if err.len() > 0 {
             warn(format("error: recipe `%s` failed: %s", r.name, err));
             failed.push(r.name);
@@ -351,8 +707,13 @@ fn build(Config cfg, Vec<string> order, bool keep_going, int verbose) -> int {
         warn(format("error: %i of %i recipes failed or were skipped", failed.len(), order.len()));
         return EXIT_FAILED;
     }
-    let _ = skipped;
-    let _ = ran;
+    if verbose >= 0 {
+        if ran == 0 {
+            say(format("wire: nothing to do, %i up to date", fresh));
+        } else {
+            say(format("wire: %i ran, %i up to date", ran, fresh));
+        }
+    }
     return 0;
 }
 
