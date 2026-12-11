@@ -128,4 +128,67 @@ check "--jobs must be at least 1" 2 "at least 1" -- -j 0 all
 cd "$root"
 rm -rf "$tmp"
 
+# Built-in steps: copy and fetch need nothing else.
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/assets/img"
+echo hi > "$tmp/assets/a.txt"; echo img > "$tmp/assets/img/b.txt"
+echo data > "$tmp/data.bin"
+sum="$(sha256sum "$tmp/data.bin" | cut -d' ' -f1)"
+cat > "$tmp/wire.toml" <<TOML
+[recipe.assets]
+use = "copy"
+from = "assets"
+to = "build/assets"
+
+[recipe.data]
+use = "fetch"
+url = "file://$tmp/data.bin"
+sha256 = "$sum"
+out = ["build/data.bin"]
+
+[recipe.bad-sum]
+use = "fetch"
+url = "file://$tmp/data.bin"
+sha256 = "00"
+out = ["build/bad.bin"]
+TOML
+cd "$tmp"
+check "copy copies a directory" 0 "1 ran" -- assets
+[[ "$(cat build/assets/img/b.txt 2>/dev/null)" == "img" ]] && echo "ok   copied files land under to" || { echo "FAIL copied files land under to"; fail=1; }
+check "fetch downloads and checks" 0 "1 ran" -- data
+check "a wrong sha256 fails" 1 "not the 00 wire.toml expects" -- bad-sum
+[[ ! -e build/bad.bin && ! -e build/bad.bin.part ]] && echo "ok   a failed fetch leaves nothing" || { echo "FAIL a failed fetch leaves nothing"; fail=1; }
+cd "$root"
+rm -rf "$tmp"
+
+# coil.* steps, with the spool that has `spool flags`.
+spool_bin="${SPOOL:-spool}"
+tmp="$(mktemp -d)"
+if (cd "$tmp" && "$spool_bin" new app --no-git >/dev/null 2>&1 && cd app && "$spool_bin" flags --json >/dev/null 2>&1); then
+  cd "$tmp/app"
+  cat > wire.toml <<'TOML'
+[wire]
+default = "all"
+
+[recipe.app]
+use = "coil.exe"
+entry = "src/main.coil"
+
+[recipe.tests]
+use = "coil.test"
+
+[recipe.all]
+needs = ["app", "tests"]
+TOML
+  SPOOL="$spool_bin" check "coil.exe and coil.test build" 0 "3 ran" --
+  [[ -x target/app ]] && echo "ok   coil.exe wrote target/app" || { echo "FAIL coil.exe wrote target/app"; fail=1; }
+  SPOOL="$spool_bin" check "and are cached" 0 "nothing to do" --
+  echo "// touched" >> src/main.coil
+  SPOOL="$spool_bin" check "a source change rebuilds" 0 "input changed: src/main.coil" -- --why app
+  cd "$root"
+else
+  echo "skip coil.* steps: $spool_bin has no \`spool flags\` yet"
+fi
+rm -rf "$tmp"
+
 exit "$fail"

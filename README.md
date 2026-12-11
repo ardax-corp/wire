@@ -14,8 +14,8 @@ wire -n app -p dev   # what would run, with [profile.dev]
 
 `coil wire …` and `spool wire …` will forward to it.
 
-> Status: early. Recipes with `run` commands build, cached and in
-> parallel; the built-in steps land next.
+> Status: early. Recipes and the built-in steps build, cached and in
+> parallel; `--watch`, `--init` and a shared output store land next.
 
 ## wire.toml
 
@@ -73,6 +73,27 @@ Built-ins take their own keys: `entry`, `opt`, `flags`, `roots` (`coil.*`),
 `paths` (`coil.test`), `from` / `to` (`copy`), `url` / `sha256` (`fetch`).
 Unknown keys are errors with the line they are on.
 
+## Built-in steps
+
+| `use` | Runs | Writes (when `out` is not given) |
+| --- | --- | --- |
+| `coil.exe` | `coil package … -o OUT ENTRY` | `target/NAME` (`.exe` on Windows) |
+| `coil.obj` | `coil package --emit obj …` | `target/NAME.o` |
+| `coil.lib` | `coil package --emit lib …` (a static library for a C host) | `target/libNAME.a` |
+| `coil.ccoil` | `coil compile …` | `target/NAME.ccoil` |
+| `coil.test` | `coil test … PATHS` (default `tests`) | nothing |
+| `copy` | copies `from` (a file, or every file under a directory) to `to` | `to` |
+| `fetch` | downloads `url` with curl and checks `sha256` | its one `out` |
+
+The `coil.*` steps compile with the flags spool gives coil for the project
+(`spool flags --json`: module roots, grants, packaging flags), so they build
+exactly as `spool build` would; wire asks `$SPOOL` (set by `spool wire`) or
+`spool` on `PATH`. `opt` adds `-O`, `flags` more coil flags, `roots` more
+module roots. With a `target` (or `wire --target TRIPLE`) they build for
+another OS or CPU into `target/TRIPLE/`. Their key covers spool's flags,
+the coil binary, `coil.toml`, `coil.lock` and every `.coil` file under the
+project's own module roots, since coil writes no dependency file.
+
 ## Command line
 
 ```text
@@ -80,6 +101,7 @@ wire [RECIPE...] [flags]
 
   -p, --profile NAME     apply [profile.NAME] over [vars]
   -s, --set KEY=VALUE    override one variable
+  -t, --target TRIPLE    build coil.* steps for this target
   -f, --file PATH        another wire.toml (default: search upward)
   -l, --list             the recipes
   -g, --graph [--dot]    the dependency tree (or Graphviz dot)
