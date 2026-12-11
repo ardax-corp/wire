@@ -1,0 +1,58 @@
+use tests::assert;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use io::file::write_text;
+use wire::glob::{matches, expand_patterns, files_of};
+
+fn tree() -> string {
+    let base = "/tmp/wire_glob_test";
+    let _ = remove_dir_all(base);
+    let _ = create_dir_all(base + "/src/a/b");
+    let _ = create_dir_all(base + "/.git");
+    let _ = write_text(base + "/src/main.coil", "m");
+    let _ = write_text(base + "/src/a/x.coil", "x");
+    let _ = write_text(base + "/src/a/b/y.coil", "y");
+    let _ = write_text(base + "/src/a/b/notes.txt", "n");
+    let _ = write_text(base + "/.git/HEAD", "h");
+    let _ = write_text(base + "/top.coil", "t");
+    return base;
+}
+
+test("star and question mark match within one segment") {
+    assert!(matches("src/*.coil", "src/main.coil"));
+    assert!(!matches("src/*.coil", "src/a/x.coil"));
+    assert!(matches("src/?/x.coil", "src/a/x.coil"));
+    assert!(matches("*", "top.coil"));
+    assert!(!matches("*.txt", "top.coil"));
+}
+
+test("double star spans directories") {
+    assert!(matches("src/**/*.coil", "src/main.coil"));
+    assert!(matches("src/**/*.coil", "src/a/b/y.coil"));
+    assert!(matches("**", "src/a/b/y.coil"));
+    assert!(!matches("src/**/*.coil", "src/a/b/notes.txt"));
+}
+
+test("patterns expand to sorted files and report missing literals") {
+    let base = tree();
+    let (found, missing) = expand_patterns(
+        base,
+        Vec::from(["src/**/*.coil", "top.coil", "src/main.coil", "nope.txt"]),
+    );
+    assert!(found.len() == 4);
+    assert!(found[0] == "src/a/b/y.coil");
+    assert!(found[1] == "src/a/x.coil");
+    assert!(found[2] == "src/main.coil");
+    assert!(found[3] == "top.coil");
+    assert!(missing.len() == 1 && missing[0] == "nope.txt");
+}
+
+test("a directory means every file under it, skipping .git") {
+    let base = tree();
+    let (found, _) = expand_patterns(base, Vec::from(["src/a"]));
+    assert!(found.len() == 3);
+    let (all, _) = expand_patterns(base, Vec::from(["**"]));
+    assert!(all.len() == 5);
+    assert!(files_of(base, "src/a/b").len() == 2);
+    assert!(files_of(base, "top.coil").len() == 1);
+}

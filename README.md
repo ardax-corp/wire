@@ -2,7 +2,7 @@
 
 A build tool for [Coil](https://github.com/ardax-corp/coil-lang) projects, written in Coil.
 `wire` runs the recipes of a `wire.toml` as a build graph: each recipe after
-what it needs, and (once caching lands) only when its inputs changed.
+what it needs, and only when something it depends on changed.
 
 ```sh
 wire                 # build the default recipe
@@ -14,9 +14,8 @@ wire -n app -p dev   # what would run, with [profile.dev]
 
 `coil wire …` and `spool wire …` will forward to it.
 
-> Status: early. Reading and checking `wire.toml`, the build order, `--list`,
-> `--graph` and `--dry-run` work; running steps, caching and the built-in
-> steps land next.
+> Status: early. Recipes with `run` commands build, cached and in
+> parallel; the built-in steps land next.
 
 ## wire.toml
 
@@ -84,10 +83,47 @@ wire [RECIPE...] [flags]
   -f, --file PATH        another wire.toml (default: search upward)
   -l, --list             the recipes
   -g, --graph [--dot]    the dependency tree (or Graphviz dot)
-  -n, --dry-run          what would run, in order
+  -n, --dry-run          what would run and why, in order
+      --why RECIPE       why RECIPE would run, or that it is up to date
+  -B, --rebuild          build the named recipes even when up to date
+      --clean [RECIPE…]  remove outputs (all, and .wire/, when none named)
+  -j, --jobs N           run up to N recipes at once (default: the CPUs)
+  -k, --keep-going       after a failure, build what does not depend on it
+      --plain            no progress line, even on a terminal
+  -q, --quiet / -v, --verbose
 ```
 
 Exit status: 0 done, 1 a step failed, 2 a bad command line or `wire.toml`.
+
+## Running
+
+Recipes run as soon as what they need is done, up to `-j` at once (the
+number of CPUs by default). A recipe's output is held until it ends and
+shown in one piece, only when it fails (or with `-v`), so parallel logs do
+not interleave. `-j 1 -v` lets commands write straight to the terminal.
+On a terminal, a progress line shows what is running (`--plain` turns it
+off; it is off with `-q`, `-v` and when `CI` is set).
+
+Ctrl+C reaches the running commands directly (they share wire's process
+group); SIGTERM to wire ends them too. wire then stops, keeping what it
+recorded of the recipes that finished.
+
+## What gets rebuilt
+
+Each recipe has a key: a SHA-256 over its definition, its environment,
+the programs its commands start, the contents of its `in` files and the
+output hashes of the recipes it needs. A recipe runs when its key changed,
+when one of its outputs is missing or was changed, with `-B`, or when it
+has `always = true`. A recipe with commands but neither `in` nor `out` runs
+every time, since there is nothing to compare.
+
+Because dependents key on what a need produced, a need that rebuilds to the
+same bytes stops there: nothing after it runs.
+
+wire keeps this in `.wire/` next to `wire.toml`: `state` (each recipe's
+key, output hash and the facts behind them, for `--why`) and `stat` (file
+hashes by size and mtime, so unchanged files are not read again; a file
+modified in the second it was hashed is read again next time).
 
 ## Building
 

@@ -1,0 +1,21 @@
+use tests::assert;
+use string::to_bytes;
+use io::file::write_text;
+use wire::sha256::{sha256_hex, sha256_file};
+
+test("known digests") {
+    assert!(
+        sha256_hex(to_bytes("")) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    assert!(
+        sha256_hex(to_bytes("abc")) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+}
+
+test("a file hashes like its bytes") {
+    let path = "/tmp/wire_sha256_test.txt";
+    let _ = write_text(path, "abc");
+    assert!(sha256_file(path).unwrap_or("") == sha256_hex(to_bytes("abc")));
+}

@@ -4,7 +4,11 @@ use string::{format, to_bytes, from_bytes};
 use text::{Joined, Searchable, Text};
 use env::var;
 use io::fs::{exists, is_file, remove_file, create_dir_all};
-use process::{Command, Stdio, Output, ProcessError};
+use process::{Command, Stdio, Output, ProcessError, Child};
+use io::Stream;
+use io::sync::read_to_end;
+use io::sync::println;
+use task::{scope, Scope, sleep};
 use wire::config::Config;
 use wire::config::Recipe;
 use wire::paths::join;
@@ -274,16 +278,62 @@ fn run_command(
     }
     c.cwd(dir);
     c.stdin(Stdio::Null);
+    // A SIGTERM to wire ends the steps it started too; Ctrl+C in a terminal
+    // reaches them directly, as they share wire's process group.
+    c.stop_with_parent(true);
     if capture {
-        return match c.output() {
-            Result::Ok(o) => new CmdResult(o.status, o.stdout, o.stderr, ""),
-            Result::Err(e) => new CmdResult(-1, "", "", start_error(argv[0], e)),
+        c.stdout(Stdio::Pipe);
+        c.stderr(Stdio::Pipe);
+        let child = match c.spawn() {
+            Result::Ok(ch) => ch,
+            Result::Err(e) => {
+                return new CmdResult(-1, "", "", start_error(argv[0], e));
+            },
         };
+        return finish(child);
     }
     return match c.status() {
         Result::Ok(code) => new CmdResult(code, "", "", ""),
         Result::Err(e) => new CmdResult(-1, "", "", start_error(argv[0], e)),
     };
+}
+
+/// Read a pipe to its end ("" when there is none).
+fn drain(Option<Stream> s) -> string {
+    return match s {
+        Option::Some(st) => match read_to_end(st) {
+            Result::Ok(b) => from_bytes(b).unwrap_or(""),
+            Result::Err(_) => "",
+        },
+        Option::None => "",
+    };
+}
+
+/// Read both pipes of `child` to their end, together (so a full stderr
+/// cannot block a child wire is reading stdout of), then wait for it. In
+/// a task scope the waits let other steps run.
+fn finish(Child child) -> CmdResult {
+    let o = child.stdout();
+    let e = child.stderr();
+    let both = scope(fn (Scope s) use (o, e) {
+        let to = s.spawn(fn () use (o) => drain(o));
+        let te = s.spawn(fn () use (e) => drain(e));
+        return (to.join().unwrap_or(""), te.join().unwrap_or(""));
+    });
+    let (out, err) = both.unwrap_or(("", ""));
+    let code = -2;
+    while code == -2 {
+        match child.try_wait() {
+            Result::Ok(Option::Some(c)) => {
+                code = c;
+            },
+            Result::Ok(Option::None) => sleep(5),
+            Result::Err(_) => {
+                code = -1;
+            },
+        }
+    }
+    return new CmdResult(code, out, err, "");
 }
 
 fn start_error(string program, ProcessError e) -> string {
@@ -295,4 +345,77 @@ fn start_error(string program, ProcessError e) -> string {
         ),
         ProcessError::Io(io) => format("`%s`: %v", program, io),
     };
+}
+
+/// How one recipe's commands went: why it failed ("" when it did not) and
+/// the text to show for it (its commands with `-v`, its output when it
+/// failed or with `-v`).
+class StepResult {
+    pub error: string,
+    pub log: string,
+}
+
+/// Run `r`'s commands in order. `live` lets them write to wire's own
+/// streams (one job at a time, with `-v`); otherwise their output is
+/// captured into the result's log. `verbose` adds the commands and the
+/// output of steps that succeeded.
+fn run_steps(Config cfg, Recipe r, bool live, bool verbose) -> StepResult {
+    if r.uses.len() > 0 {
+        return new StepResult(
+            format("built-in step `%s` is not available in this wire yet", r.uses),
+            "",
+        );
+    }
+    if r.run.len() == 0 {
+        return new StepResult("", "");
+    }
+    clear_outputs(cfg, r);
+    if let Result::Err(e) = prepare_outputs(cfg, r) {
+        return new StepResult(e, "");
+    }
+    let envs = step_env(cfg, r);
+    let dir = step_dir(cfg, r);
+    let log: Vec<string> = Vec::new();
+    let i = 0;
+    while i < r.run.len() {
+        let cmd = r.run[i];
+        if verbose {
+            if live {
+                let _ = println("  $ " + cmd);
+            } else {
+                log.push("  $ " + cmd);
+            }
+        }
+        let res = run_command(cmd, r.shell, dir, envs, !live);
+        if res.error.len() > 0 {
+            clear_outputs(cfg, r);
+            return new StepResult(res.error, log.join("\n"));
+        }
+        if res.status != 0 || verbose {
+            if res.stdout.len() > 0 {
+                log.push(res.stdout.trim_end());
+            }
+            if res.stderr.len() > 0 {
+                log.push(res.stderr.trim_end());
+            }
+        }
+        if res.status != 0 {
+            clear_outputs(cfg, r);
+            return new StepResult(format("`%s` exited with %i", cmd, res.status), log.join("\n"));
+        }
+        i = i + 1;
+    }
+    let missing = missing_outputs(cfg, r);
+    if missing.len() > 0 {
+        clear_outputs(cfg, r);
+        let s = "s";
+        if missing.len() == 1 {
+            s = "";
+        }
+        return new StepResult(
+            format("it did not write its declared output%s %s", s, missing.join(", ")),
+            log.join("\n"),
+        );
+    }
+    return new StepResult("", log.join("\n"));
 }

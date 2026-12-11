@@ -1,0 +1,88 @@
+use tests::assert;
+use io::fs::remove_dir_all;
+use io::fs::create_dir_all;
+use io::file::write_text;
+use wire::cache::{Dep, Entry, fields, changes, key_of, load_state, save_state, load_memo, save_memo, State, StatMemo};
+
+fn dep(string kind, string name, string hash) -> Dep {
+    return new Dep(kind, name, hash);
+}
+
+fn base(string name) -> string {
+    let b = "/tmp/wire_cache_test_" + name;
+    let _ = remove_dir_all(b);
+    let _ = create_dir_all(b);
+    return b;
+}
+
+test("fields keep the rest of the line in the last one") {
+    let f = fields("abc 1 2 3 a path with spaces", 5);
+    assert!(f.len() == 5);
+    assert!(f[0] == "abc" && f[3] == "3");
+    assert!(f[4] == "a path with spaces");
+    assert!(fields("x", 3).len() == 1);
+}
+
+test("changes name what differs") {
+    let before: Vec<Dep> = Vec::new();
+    before.push(dep("def", "-", "d1"));
+    before.push(dep("in", "a.txt", "h1"));
+    before.push(dep("in", "gone.txt", "h2"));
+    before.push(dep("need", "gen", "o1"));
+    let now: Vec<Dep> = Vec::new();
+    now.push(dep("def", "-", "d1"));
+    now.push(dep("in", "a.txt", "h9"));
+    now.push(dep("in", "new.txt", "h3"));
+    now.push(dep("need", "gen", "o1"));
+    let c = changes(before, now);
+    assert!(c.len() == 3);
+    assert!(c[0] == "input changed: a.txt");
+    assert!(c[1] == "input added: new.txt");
+    assert!(c[2] == "input removed: gone.txt");
+    assert!(changes(now, now).len() == 0);
+}
+
+test("the key depends on every fact and their order") {
+    let a: Vec<Dep> = Vec::new();
+    a.push(dep("in", "a", "1"));
+    a.push(dep("in", "b", "2"));
+    let b: Vec<Dep> = Vec::new();
+    b.push(dep("in", "a", "1"));
+    b.push(dep("in", "b", "3"));
+    assert!(key_of("0.1.0", a) == key_of("0.1.0", a));
+    assert!(key_of("0.1.0", a) != key_of("0.1.0", b));
+    assert!(key_of("0.1.0", a) != key_of("0.2.0", a));
+}
+
+test("state survives a save and a load") {
+    let path = base("state") + "/.wire/state";
+    let st = load_state(path);
+    let deps: Vec<Dep> = Vec::new();
+    deps.push(dep("in", "src/a b.txt", "h1"));
+    deps.push(dep("need", "gen", "o1"));
+    st.put(new Entry("app", "k1", "o2", deps));
+    assert!(save_state(st, path).is_ok());
+    let back = load_state(path);
+    let e = back.get("app").unwrap_or(new Entry("", "", "", Vec::new()));
+    assert!(e.key == "k1" && e.out == "o2");
+    assert!(e.deps.len() == 2);
+    assert!(e.deps[0].kind == "in" && e.deps[0].name == "src/a b.txt" && e.deps[0].hash == "h1");
+    back.forget("app");
+    assert!(back.get("app").is_none());
+}
+
+test("the stat memo reuses settled hashes and rehashes changed files") {
+    let b = base("memo");
+    let f = b + "/x.txt";
+    let _ = write_text(f, "abc");
+    let memo = load_memo(b + "/stat");
+    let h1 = memo.file_hash(f).unwrap_or("");
+    assert!(h1 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert!(save_memo(memo, b + "/stat").is_ok());
+    let again = load_memo(b + "/stat");
+    assert!(again.entries.len() == 1);
+    // Same size, written within the second it was hashed: still noticed.
+    let _ = write_text(f, "abd");
+    assert!(again.file_hash(f).unwrap_or("") != h1);
+    assert!(load_memo(b + "/missing").entries.len() == 0);
+}
