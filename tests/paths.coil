@@ -1,0 +1,22 @@
+use tests::assert;
+use wire::paths::{join, parent, is_absolute};
+
+test("join adds one separator and keeps absolute paths") {
+    assert!(join("a", "b") == "a/b");
+    assert!(join("a/", "b") == "a/b");
+    assert!(join("a", "/b") == "/b");
+    assert!(join("", "b") == "b");
+}
+
+test("parent drops the last component") {
+    assert!(parent("a/b/c") == "a/b");
+    assert!(parent("a/b/") == "a");
+    assert!(parent("/c") == "/");
+    assert!(parent("c") == "");
+}
+
+test("absolute paths") {
+    assert!(is_absolute("/x"));
+    assert!(is_absolute("C:/x"));
+    assert!(!is_absolute("x/y"));
+}

@@ -1,0 +1,90 @@
+// Small path helpers on `/`-separated strings (Windows paths are given
+// with `/` or `\`; both are accepted as separators when splitting).
+use string::{to_bytes, from_bytes};
+use text::Searchable;
+use io::fs::is_file;
+
+/// `a/b`, without doubling a separator and keeping an absolute `b`.
+fn join(string a, string b) -> string {
+    if a.len() == 0 || b.len() == 0 {
+        if a.len() == 0 {
+            return b;
+        }
+        return a;
+    }
+    if is_absolute(b) {
+        return b;
+    }
+    if a.ends_with("/") || a.ends_with("\\") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fn is_sep(byte c) -> bool {
+    return c == ("/" as byte) || c == ("\\" as byte);
+}
+
+/// `/x`, `\x` or a drive `C:`.
+fn is_absolute(string p) -> bool {
+    let b = to_bytes(p);
+    if b.len() == 0 {
+        return false;
+    }
+    if is_sep(b[0]) {
+        return true;
+    }
+    return b.len() >= 2 && b[1] == (":" as byte);
+}
+
+/// The directory part (`a/b/c` -> `a/b`, `c` -> "", `/c` -> `/`).
+fn parent(string p) -> string {
+    let b = to_bytes(p);
+    let end = b.len();
+    // Ignore trailing separators.
+    while end > 1 && is_sep(b[end - 1]) {
+        end = end - 1;
+    }
+    let i = end - 1;
+    while i >= 0 && !is_sep(b[i]) {
+        i = i - 1;
+    }
+    if i < 0 {
+        return "";
+    }
+    if i == 0 {
+        return from_bytes(one_byte(b[0])).unwrap_or("/");
+    }
+    let out: Vec<byte> = Vec::new();
+    let k = 0;
+    while k < i {
+        out.push(b[k]);
+        k = k + 1;
+    }
+    return from_bytes(out).unwrap_or("");
+}
+
+/// The first `wire.toml` in `dir` or a directory above it.
+fn find_upward(string dir, string name) -> Option<string> {
+    let d = dir;
+    let guard = 0;
+    while guard < 256 {
+        let candidate = join(d, name);
+        if is_file(candidate).unwrap_or(false) {
+            return Option::Some(candidate);
+        }
+        let up = parent(d);
+        if up.len() == 0 || up == d {
+            return Option::None;
+        }
+        d = up;
+        guard = guard + 1;
+    }
+    return Option::None;
+}
+
+fn one_byte(byte c) -> Vec<byte> {
+    let v: Vec<byte> = Vec::new();
+    v.push(c);
+    return v;
+}

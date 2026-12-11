@@ -1,0 +1,935 @@
+// wire.toml: read, validate, and expand into recipes.
+//
+// The file is TOML (coil-toml). Every table and key is checked against the
+// schema below; an unknown key is an error that names the table and the
+// line it is on, so a typo never silently does nothing.
+use string::{format, to_bytes};
+use text::{Searchable, Text, Joined};
+use toml::{Toml, TomlValue, TomlError};
+use io::file::read_text;
+use wire::vars::{expand, Vars, new_vars};
+
+/// The schema version this wire reads.
+const SCHEMA_VERSION = 1;
+
+/// Built-in steps a recipe can `use`, with the keys each one takes.
+fn builtin_names() -> Vec<string> {
+    return ["coil.exe", "coil.ccoil", "coil.obj", "coil.lib", "coil.test", "copy", "fetch"];
+}
+
+fn builtin_keys(string name) -> Vec<string> {
+    if name == "coil.exe" || name == "coil.obj" || name == "coil.lib" || name == "coil.ccoil" {
+        return ["entry", "opt", "flags", "roots"];
+    }
+    if name == "coil.test" {
+        return ["paths", "flags", "roots"];
+    }
+    if name == "copy" {
+        return ["from", "to"];
+    }
+    if name == "fetch" {
+        return ["url", "sha256"];
+    }
+    return [];
+}
+
+/// Keys every recipe takes, whatever it does.
+fn recipe_keys() -> Vec<string> {
+    return [
+        "description",
+        "needs",
+        "in",
+        "out",
+        "run",
+        "shell",
+        "use",
+        "cwd",
+        "env",
+        "always",
+        "target",
+    ];
+}
+
+/// One named recipe, after variable expansion.
+class Recipe {
+    /// The name after `recipe.` (what `wire NAME` takes).
+    pub name: string,
+    /// One line for `wire --list`.
+    pub description: string,
+    /// Recipes that run first.
+    pub needs: Vec<string>,
+    /// Input files and globs, relative to the wire.toml directory.
+    pub inputs: Vec<string>,
+    /// Declared outputs.
+    pub outputs: Vec<string>,
+    /// Commands, run in order.
+    pub run: Vec<string>,
+    /// Run each command through the system shell.
+    pub shell: bool,
+    /// The built-in step, or "".
+    pub uses: string,
+    /// Working directory, relative to the wire.toml directory ("" = there).
+    pub cwd: string,
+    /// Extra environment for this recipe's steps.
+    pub env: Vec<(string, string)>,
+    /// Never cached: runs every time it is asked for.
+    pub always: bool,
+    /// Cross triple for `coil.*` steps, or "".
+    pub target: string,
+    /// A built-in's own keys, each with its values (a string is one value).
+    pub params: Vec<(string, Vec<string>)>,
+    /// Line of the `[recipe.NAME]` header (0 when not found).
+    pub line: int,
+}
+
+impl Recipe {
+    /// The values of the built-in key `key`, or none.
+    pub fn param(string key) -> Vec<string> {
+        let i = 0;
+        while i < self.params.len() {
+            let (k, v) = self.params[i];
+            if k == key {
+                return v;
+            }
+            i = i + 1;
+        }
+        let none: Vec<string> = Vec::new();
+        return none;
+    }
+
+    /// The single value of a built-in key, or `fallback`.
+    pub fn param_or(string key, string fallback) -> string {
+        let v = self.param(key);
+        if v.len() == 0 {
+            return fallback;
+        }
+        return v[0];
+    }
+
+    /// Whether this recipe only groups others (no command, no built-in).
+    pub fn is_alias() -> bool {
+        return self.run.len() == 0 && self.uses.len() == 0;
+    }
+}
+
+/// A whole wire.toml, expanded for one profile and set of overrides.
+class Config {
+    /// The file it was read from.
+    pub path: string,
+    /// Its directory: recipe paths are relative to it.
+    pub dir: string,
+    /// What a bare `wire` builds ("" = nothing named).
+    pub default: string,
+    /// Final variable values (after the profile and `--set`).
+    pub vars: Vars,
+    /// Host variables steps may see.
+    pub env_pass: Vec<string>,
+    /// Variables set for every step.
+    pub env_set: Vec<(string, string)>,
+    /// Recipes in file order.
+    pub recipes: Vec<Recipe>,
+    /// Profile names in file order.
+    pub profiles: Vec<string>,
+}
+
+impl Config {
+    /// The recipe called `name`.
+    pub fn find(string name) -> Option<Recipe> {
+        let i = 0;
+        while i < self.recipes.len() {
+            if self.recipes[i].name == name {
+                return Option::Some(self.recipes[i]);
+            }
+            i = i + 1;
+        }
+        return Option::None;
+    }
+
+    /// Recipe names in file order.
+    pub fn names() -> Vec<string> {
+        let out: Vec<string> = Vec::new();
+        let i = 0;
+        while i < self.recipes.len() {
+            out.push(self.recipes[i].name);
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+/// What the command line asks of the file: a profile and `--set` overrides.
+class LoadOptions {
+    /// `-p NAME`, or "".
+    pub profile: string,
+    /// `-s KEY=VALUE`, in order.
+    pub sets: Vec<(string, string)>,
+}
+
+fn new_load_options() -> LoadOptions {
+    let sets: Vec<(string, string)> = Vec::new();
+    return new LoadOptions("", sets);
+}
+
+// ---------------------------------------------------------------------------
+// Errors with a line
+// ---------------------------------------------------------------------------
+
+/// `wire.toml:LINE: MSG`, or `wire.toml: MSG` when the line is unknown.
+fn at(string path, int line, string msg) -> string {
+    if line > 0 {
+        return format("%s:%i: %s", path, line, msg);
+    }
+    return format("%s: %s", path, msg);
+}
+
+/// The 1-based line of the header `[name]`, or 0.
+fn header_line(Vec<string> lines, string name) -> int {
+    let want = "[" + name + "]";
+    let i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t == want || t.starts_with(want + " ") || t.starts_with(want + "#") {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// The line of `key = …` in the table whose header is on line `from`
+/// (0: the root table, before any header), or `from` when not found.
+fn key_line(Vec<string> lines, int from, string key) -> int {
+    let i = from;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("[") {
+            return from;
+        }
+        if t.starts_with(key) {
+            let rest = t.slice(key.len(), t.len()).unwrap_or("");
+            let r = rest.trim_start();
+            if r.starts_with("=") || r.starts_with(".") {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return from;
+}
+
+fn toml_error_text(string path, TomlError e) -> string {
+    return match e {
+        TomlError::Invalid { line, column } => at(
+            path,
+            line,
+            format("not valid TOML (column %i)", column),
+        ),
+        TomlError::Utf8 { line, column } => at(
+            path,
+            line,
+            format("not valid UTF-8 (column %i)", column),
+        ),
+        TomlError::Number { line, column } => at(
+            path,
+            line,
+            format("malformed number (column %i)", column),
+        ),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Typed reads
+// ---------------------------------------------------------------------------
+
+fn kind_name(TomlValue v) -> string {
+    if v.is_string() {
+        return "a string";
+    }
+    if v.is_int() {
+        return "an integer";
+    }
+    if v.is_float() {
+        return "a float";
+    }
+    if v.is_bool() {
+        return "a boolean";
+    }
+    if v.is_array() {
+        return "an array";
+    }
+    if v.is_table() {
+        return "a table";
+    }
+    return "a date";
+}
+
+/// A string, or a string array, as a list (`"a"` is `["a"]`).
+fn strings_of(TomlValue v, string what) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    if v.is_string() {
+        out.push(v.s);
+        return out;
+    }
+    if !v.is_array() {
+        raise format("`%s` must be a string or an array of strings, not %s", what, kind_name(v));
+    }
+    let i = 0;
+    while i < v.array_len() {
+        let e = v.child(i);
+        if !e.is_string() {
+            raise format("`%s` must hold strings, but item %i is %s", what, i + 1, kind_name(e));
+        }
+        out.push(e.s);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn string_of(TomlValue v, string what) -> Result<string, string> {
+    if !v.is_string() {
+        raise format("`%s` must be a string, not %s", what, kind_name(v));
+    }
+    return v.s;
+}
+
+fn bool_of(TomlValue v, string what) -> Result<bool, string> {
+    if !v.is_bool() {
+        raise format("`%s` must be true or false, not %s", what, kind_name(v));
+    }
+    return v.flag;
+}
+
+/// A scalar as text: strings as they are, numbers and booleans spelled.
+fn scalar_text(TomlValue v, string what) -> Result<string, string> {
+    if v.is_string() {
+        return v.s;
+    }
+    if v.is_int() {
+        return format("%i", v.i);
+    }
+    if v.is_bool() {
+        if v.flag {
+            return "true";
+        }
+        return "false";
+    }
+    raise format("`%s` must be a string, number or boolean, not %s", what, kind_name(v));
+}
+
+/// A table of scalars as `(key, text)` pairs in file order.
+fn pairs_of(TomlValue t, string what) -> Result<Vec<(string, string)>, string> {
+    if !t.is_table() {
+        raise format("`%s` must be a table, not %s", what, kind_name(t));
+    }
+    let out: Vec<(string, string)> = Vec::new();
+    let i = 0;
+    while i < t.table_len() {
+        let k = t.key_at(i);
+        out.push((k, scalar_text(t.child(i), what + "." + k)?));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn contains_str(Vec<string> xs, string x) -> bool {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// A recipe name: letters, digits, `-`, `_`, `.`, `:`; not starting with `-`.
+fn valid_name(string n) -> bool {
+    let b = to_bytes(n);
+    if b.len() == 0 || b[0] == ("-" as byte) {
+        return false;
+    }
+    let i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= "a" && c <= "z") ||
+                 (c >= "A" && c <= "Z") ||
+                 (c >= "0" && c <= "9") ||
+                 c == "-" ||
+                 c == "_" ||
+                 c == "." ||
+                 c == ":";
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// Read and expand the file at `path`.
+fn load(string path, string dir, LoadOptions opts) -> Result<Config, string> {
+    let text = match read_text(path) {
+        Result::Ok(t) => t,
+        Result::Err(e) => raise format("cannot read %s: %v", path, e),
+    };
+    return parse(text, path, dir, opts)?;
+}
+
+/// Parse the text of a wire.toml (`path` names it in errors).
+fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Config, string> {
+    let root = match Toml::v1().decode_str(text) {
+        Result::Ok(v) => v,
+        Result::Err(e) => raise toml_error_text(path, e),
+    };
+    let lines = text.split("\n");
+
+    // Top-level tables.
+    let i = 0;
+    while i < root.table_len() {
+        let k = root.key_at(i);
+        let tl = header_line(lines, k);
+        if tl == 0 {
+            tl = key_line(lines, 0, k);
+        }
+        if !contains_str(["wire", "vars", "profile", "env", "recipe"], k) {
+            raise at(
+                path,
+                tl,
+                format("unknown table or key `%s` (expected wire, vars, profile, env, recipe)", k),
+            );
+        }
+        if !root.child(i).is_table() {
+            raise at(path, tl, format("`%s` must be a table", k));
+        }
+        i = i + 1;
+    }
+
+    // [wire]
+    let default = "";
+    if root.has("wire") {
+        let w = root.get("wire");
+        let line = header_line(lines, "wire");
+        let j = 0;
+        while j < w.table_len() {
+            let k = w.key_at(j);
+            let v = w.child(j);
+            let kl = key_line(lines, line, k);
+            if k == "version" {
+                if !v.is_int() {
+                    raise at(path, kl, "`wire.version` must be an integer");
+                }
+                if v.i > SCHEMA_VERSION {
+                    raise at(
+                        path,
+                        kl,
+                        format(
+                            "this file needs wire schema %i; this wire reads %i (update wire)",
+                            v.i,
+                            SCHEMA_VERSION,
+                        ),
+                    );
+                }
+                if v.i < 1 {
+                    raise at(path, kl, "`wire.version` starts at 1");
+                }
+            } else if k == "default" {
+                default = match string_of(v, "wire.default") {
+                    Result::Ok(s) => s,
+                    Result::Err(e) => raise at(path, kl, e),
+                };
+            } else {
+                raise at(path, kl, format("unknown key `wire.%s` (expected version, default)", k));
+            }
+            j = j + 1;
+        }
+    }
+
+    // [vars], then the profile, then --set.
+    let vars = new_vars();
+    if root.has("vars") {
+        let pairs = match pairs_of(root.get("vars"), "vars") {
+            Result::Ok(p) => p,
+            Result::Err(e) => raise at(path, header_line(lines, "vars"), e),
+        };
+        let j = 0;
+        while j < pairs.len() {
+            let (k, v) = pairs[j];
+            vars.set(k, v);
+            j = j + 1;
+        }
+    }
+    let profiles: Vec<string> = Vec::new();
+    if root.has("profile") {
+        let p = root.get("profile");
+        let j = 0;
+        while j < p.table_len() {
+            let name = p.key_at(j);
+            profiles.push(name);
+            if name == opts.profile {
+                let pairs = match pairs_of(p.child(j), "profile." + name) {
+                    Result::Ok(x) => x,
+                    Result::Err(e) => raise at(path, header_line(lines, "profile." + name), e),
+                };
+                let m = 0;
+                while m < pairs.len() {
+                    let (k, v) = pairs[m];
+                    vars.set(k, v);
+                    m = m + 1;
+                }
+            }
+            j = j + 1;
+        }
+    }
+    if opts.profile.len() > 0 && !contains_str(profiles, opts.profile) {
+        if profiles.len() == 0 {
+            raise at(
+                path,
+                0,
+                format("no profile `%s`: the file defines no [profile.NAME] tables", opts.profile),
+            );
+        }
+        raise at(
+            path,
+            0,
+            format("no profile `%s` (profiles: %s)", opts.profile, profiles.join(", ")),
+        );
+    }
+    let j = 0;
+    while j < opts.sets.len() {
+        let (k, v) = opts.sets[j];
+        vars.set(k, v);
+        j = j + 1;
+    }
+    // Variables may refer to each other: expand them once, in order.
+    let vars = match vars.resolved() {
+        Result::Ok(v) => v,
+        Result::Err(e) => raise at(path, header_line(lines, "vars"), e),
+    };
+
+    // [env]
+    let env_pass: Vec<string> = Vec::new();
+    let env_set: Vec<(string, string)> = Vec::new();
+    if root.has("env") {
+        let e = root.get("env");
+        let line = header_line(lines, "env");
+        let m = 0;
+        while m < e.table_len() {
+            let k = e.key_at(m);
+            let v = e.child(m);
+            let kl = key_line(lines, line, k);
+            if k == "pass" {
+                env_pass = match strings_of(v, "env.pass") {
+                    Result::Ok(x) => x,
+                    Result::Err(err) => raise at(path, kl, err),
+                };
+            } else if k == "set" {
+                let pairs = match pairs_of(v, "env.set") {
+                    Result::Ok(x) => x,
+                    Result::Err(err) => raise at(path, kl, err),
+                };
+                let n = 0;
+                while n < pairs.len() {
+                    let (pk, pv) = pairs[n];
+                    let ev = match expand(pv, vars) {
+                        Result::Ok(x) => x,
+                        Result::Err(err) => raise at(path, kl, err),
+                    };
+                    env_set.push((pk, ev));
+                    n = n + 1;
+                }
+            } else {
+                raise at(path, kl, format("unknown key `env.%s` (expected pass, set)", k));
+            }
+            m = m + 1;
+        }
+    }
+
+    // [recipe.NAME]
+    let recipes: Vec<Recipe> = Vec::new();
+    if root.has("recipe") {
+        let rt = root.get("recipe");
+        let m = 0;
+        while m < rt.table_len() {
+            let name = rt.key_at(m);
+            let line = header_line(lines, "recipe." + name);
+            if !valid_name(name) {
+                raise at(
+                    path,
+                    line,
+                    format(
+                        "recipe name `%s`: use letters, digits, `-`, `_`, `.` and `:` (not a leading `-`)",
+                        name,
+                    ),
+                );
+            }
+            let body = rt.child(m);
+            if !body.is_table() {
+                raise at(path, line, format("`recipe.%s` must be a table", name));
+            }
+            let r = match recipe_of(path, name, body, vars, lines, line) {
+                Result::Ok(r) => r,
+                Result::Err(e) => raise e,
+            };
+            recipes.push(r);
+            m = m + 1;
+        }
+    }
+    let cfg = new Config(path, dir, default, vars, env_pass, env_set, recipes, profiles);
+    check_references(cfg, lines)?;
+    return cfg;
+}
+
+/// Expand `${var}` in every string, naming the key in errors.
+fn expand_all(Vec<string> xs, Vars vars, string what) -> Result<Vec<string>, string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < xs.len() {
+        out.push(
+            match expand(xs[i], vars) {
+                Result::Ok(s) => s,
+                Result::Err(e) => raise format("`%s`: %s", what, e),
+            },
+        );
+        i = i + 1;
+    }
+    return out;
+}
+
+fn recipe_of(
+    string path,
+    string name,
+    TomlValue body,
+    Vars vars,
+    Vec<string> lines,
+    int line,
+) -> Result<Recipe, string> {
+    let description = "";
+    let needs: Vec<string> = Vec::new();
+    let inputs: Vec<string> = Vec::new();
+    let outputs: Vec<string> = Vec::new();
+    let run: Vec<string> = Vec::new();
+    let shell = false;
+    let uses = "";
+    let cwd = "";
+    let env: Vec<(string, string)> = Vec::new();
+    let always = false;
+    let target = "";
+    let params: Vec<(string, Vec<string>)> = Vec::new();
+
+    // `use` first: it decides which other keys are allowed.
+    if body.has("use") {
+        let kl = key_line(lines, line, "use");
+        uses = match string_of(body.get("use"), "use") {
+            Result::Ok(s) => s,
+            Result::Err(e) => raise at(path, kl, e),
+        };
+        if !contains_str(builtin_names(), uses) {
+            raise at(
+                path,
+                kl,
+                format("unknown built-in `%s` (built-ins: %s)", uses, builtin_names().join(", ")),
+            );
+        }
+    }
+    let extra = builtin_keys(uses);
+
+    let i = 0;
+    while i < body.table_len() {
+        let k = body.key_at(i);
+        let v = body.child(i);
+        let kl = key_line(lines, line, k);
+        let what = format("recipe.%s.%s", name, k);
+        if k == "description" {
+            description = match string_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "needs" {
+            needs = match strings_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "in" {
+            inputs = match strings_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            inputs = match expand_all(inputs, vars, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "out" {
+            outputs = match strings_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            outputs = match expand_all(outputs, vars, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "run" {
+            run = match strings_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            run = match expand_all(run, vars, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "shell" {
+            shell = match bool_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "use" {} else if k == "cwd" {
+            // read above
+
+            cwd = match string_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            cwd = match expand(cwd, vars) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, format("`%s`: %s", what, e)),
+            };
+        } else if k == "env" {
+            let pairs = match pairs_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            let n = 0;
+            while n < pairs.len() {
+                let (pk, pv) = pairs[n];
+                let ev = match expand(pv, vars) {
+                    Result::Ok(x) => x,
+                    Result::Err(e) => raise at(path, kl, format("`%s.%s`: %s", what, pk, e)),
+                };
+                env.push((pk, ev));
+                n = n + 1;
+            }
+        } else if k == "always" {
+            always = match bool_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "target" {
+            target = match string_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            target = match expand(target, vars) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, format("`%s`: %s", what, e)),
+            };
+        } else if contains_str(extra, k) {
+            let vals = match strings_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(_) => match scalar_text(v, what) {
+                    Result::Ok(s) => one(s),
+                    Result::Err(e) => raise at(path, kl, e),
+                },
+            };
+            let vals = match expand_all(vals, vars, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            params.push((k, vals));
+        } else {
+            let allowed = recipe_keys();
+            let j = 0;
+            while j < extra.len() {
+                allowed.push(extra[j]);
+                j = j + 1;
+            }
+            let hint = "";
+            if uses.len() == 0 && contains_any_builtin_key(k) {
+                hint = " (that key belongs to a built-in step: add `use = \"...\"`)";
+            }
+            raise at(
+                path,
+                kl,
+                format("unknown key `%s`%s; expected one of: %s", what, hint, allowed.join(", ")),
+            );
+        }
+        i = i + 1;
+    }
+
+    if run.len() > 0 && uses.len() > 0 {
+        raise at(
+            path,
+            line,
+            format(
+                "recipe `%s` has both `run` and `use`: a recipe runs commands or a built-in step, not both",
+                name,
+            ),
+        );
+    }
+    if shell && run.len() == 0 {
+        raise at(path, line, format("recipe `%s` sets `shell` but has no `run`", name));
+    }
+    if uses == "copy" {
+        if params_missing(params, "from") || params_missing(params, "to") {
+            raise at(
+                path,
+                line,
+                format("recipe `%s`: `use = \"copy\"` needs `from` and `to`", name),
+            );
+        }
+    }
+    if uses == "fetch" {
+        if params_missing(params, "url") || params_missing(params, "sha256") || outputs.len() != 1 {
+            raise at(
+                path,
+                line,
+                format(
+                    "recipe `%s`: `use = \"fetch\"` needs `url`, `sha256` and exactly one `out`",
+                    name,
+                ),
+            );
+        }
+    }
+    if (uses == "coil.exe" || uses == "coil.obj" || uses == "coil.lib" || uses == "coil.ccoil") &&
+       params_missing(params, "entry") {
+        raise at(path, line, format("recipe `%s`: `use = \"%s\"` needs `entry`", name, uses));
+    }
+    return new Recipe(
+        name,
+        description,
+        needs,
+        inputs,
+        outputs,
+        run,
+        shell,
+        uses,
+        cwd,
+        env,
+        always,
+        target,
+        params,
+        line,
+    );
+}
+
+fn params_missing(Vec<(string, Vec<string>)> params, string key) -> bool {
+    let i = 0;
+    while i < params.len() {
+        let (k, v) = params[i];
+        if k == key && v.len() > 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn contains_any_builtin_key(string k) -> bool {
+    let names = builtin_names();
+    let i = 0;
+    while i < names.len() {
+        if contains_str(builtin_keys(names[i]), k) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Every `needs` and the default name a recipe that exists.
+fn check_references(Config cfg, Vec<string> lines) -> Result<(), string> {
+    let names = cfg.names();
+    if cfg.default.len() > 0 && !contains_str(names, cfg.default) {
+        raise at(
+            cfg.path,
+            key_line(lines, header_line(lines, "wire"), "default"),
+            format("`wire.default` names `%s`, which is not a recipe", cfg.default),
+        );
+    }
+    let i = 0;
+    while i < cfg.recipes.len() {
+        let r = cfg.recipes[i];
+        let j = 0;
+        while j < r.needs.len() {
+            if !contains_str(names, r.needs[j]) {
+                raise at(
+                    cfg.path,
+                    key_line(lines, r.line, "needs"),
+                    format(
+                        "recipe `%s` needs `%s`, which is not a recipe%s",
+                        r.name,
+                        r.needs[j],
+                        did_you_mean(r.needs[j], names),
+                    ),
+                );
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+/// ` (did you mean `x`?)` for the closest name within two edits, or "".
+fn did_you_mean(string word, Vec<string> names) -> string {
+    if word.len() < 3 {
+        return "";
+    }
+    let best = "";
+    let best_d = 3;
+    let i = 0;
+    while i < names.len() {
+        let d = edit_distance(word, names[i]);
+        if d < best_d {
+            best_d = d;
+            best = names[i];
+        }
+        i = i + 1;
+    }
+    if best.len() == 0 {
+        return "";
+    }
+    return format(" (did you mean `%s`?)", best);
+}
+
+fn edit_distance(string a, string b) -> int {
+    let x = to_bytes(a);
+    let y = to_bytes(b);
+    let prev: Vec<int> = Vec::new();
+    let j = 0;
+    while j <= y.len() {
+        prev.push(j);
+        j = j + 1;
+    }
+    let i = 1;
+    while i <= x.len() {
+        let cur: Vec<int> = [i];
+        let k = 1;
+        while k <= y.len() {
+            let cost = 1;
+            if x[i - 1] == y[k - 1] {
+                cost = 0;
+            }
+            let best = prev[k] + 1;
+            if cur[k - 1] + 1 < best {
+                best = cur[k - 1] + 1;
+            }
+            if prev[k - 1] + cost < best {
+                best = prev[k - 1] + cost;
+            }
+            cur.push(best);
+            k = k + 1;
+        }
+        prev = cur;
+        i = i + 1;
+    }
+    return prev[y.len()];
+}
+
+fn one(string s) -> Vec<string> {
+    let v: Vec<string> = Vec::new();
+    v.push(s);
+    return v;
+}

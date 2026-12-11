@@ -1,0 +1,118 @@
+use tests::assert;
+use text::Searchable;
+use wire::config::{parse, new_load_options, LoadOptions, Config};
+
+const SAMPLE = "[wire]
+version = 1
+default = \"app\"
+
+[vars]
+opt = \"3\"
+out = \"target\"
+
+[profile.dev]
+opt = \"0\"
+
+[env]
+pass = [\"PATH\"]
+set = { LANG = \"C\" }
+
+[recipe.gen]
+description = \"Generate code\"
+in = [\"schema/*.json\"]
+out = [\"src/gen.coil\"]
+run = \"coil tools/gen.coil\"
+
+[recipe.app]
+use = \"coil.exe\"
+entry = \"src/main.coil\"
+opt = \"${opt}\"
+needs = [\"gen\"]
+out = [\"${out}/app\"]
+";
+
+fn cfg_of(string text, LoadOptions opts) -> Result<Config, string> {
+    return parse(text, "wire.toml", ".", opts)?;
+}
+
+fn error_of(string text) -> string {
+    return match cfg_of(text, new_load_options()) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+}
+
+test("parses recipes in file order with defaults") {
+    let c = cfg_of(SAMPLE, new_load_options())?;
+    assert!(c.default == "app");
+    assert!(c.recipes.len() == 2);
+    let gen = c.recipes[0];
+    assert!(gen.name == "gen");
+    assert!(gen.description == "Generate code");
+    assert!(gen.run.len() == 1 && gen.run[0] == "coil tools/gen.coil");
+    let app = c.recipes[1];
+    assert!(app.uses == "coil.exe");
+    assert!(app.param_or("entry", "") == "src/main.coil");
+    assert!(app.param_or("opt", "") == "3");
+    assert!(app.outputs[0] == "target/app");
+    assert!(c.env_pass.len() == 1);
+}
+
+test("a profile and --set override vars") {
+    let opts = new_load_options();
+    opts.profile = "dev";
+    let c = cfg_of(SAMPLE, opts)?;
+    assert!(c.recipes[1].param_or("opt", "") == "0");
+    let opts2 = new_load_options();
+    opts2.profile = "dev";
+    opts2.sets.push(("opt", "2"));
+    let c2 = cfg_of(SAMPLE, opts2)?;
+    assert!(c2.recipes[1].param_or("opt", "") == "2");
+}
+
+test("an unknown profile is an error") {
+    let opts = new_load_options();
+    opts.profile = "nope";
+    let failed = match cfg_of(SAMPLE, opts) {
+        Result::Ok(_) => false,
+        Result::Err(e) => e.contains("no profile `nope`"),
+    };
+    assert!(failed);
+}
+
+test("unknown keys name the key and its line") {
+    let e = error_of("[recipe.a]\nrun = \"x\"\nrnu = \"y\"\n");
+    assert!(e.contains("wire.toml:3:"));
+    assert!(e.contains("recipe.a.rnu"));
+}
+
+test("a built-in key without use says so") {
+    let e = error_of("[recipe.a]\nentry = \"m.coil\"\n");
+    assert!(e.contains("add `use"));
+}
+
+test("run and use together are an error") {
+    let e = error_of("[recipe.a]\nrun = \"x\"\nuse = \"copy\"\nfrom = \"a\"\nto = \"b\"\n");
+    assert!(e.contains("both `run` and `use`"));
+}
+
+test("needs must name a recipe, with a suggestion") {
+    let e = error_of("[recipe.build]\nrun = \"x\"\n[recipe.b]\nneeds = [\"biuld\"]\n");
+    assert!(e.contains("needs `biuld`"));
+    assert!(e.contains("did you mean `build`"));
+}
+
+test("a newer schema is refused") {
+    let e = error_of("[wire]\nversion = 9\n");
+    assert!(e.contains("schema 9"));
+}
+
+test("bad TOML reports its line") {
+    let e = error_of("[recipe.a]\nrun = = 1\nshell = true\n");
+    assert!(e.contains("wire.toml:2:"));
+}
+
+test("unknown built-ins are listed") {
+    let e = error_of("[recipe.a]\nuse = \"coil.zip\"\n");
+    assert!(e.contains("unknown built-in `coil.zip`"));
+}
