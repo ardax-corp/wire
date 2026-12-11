@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# End-to-end checks of a built wire on the projects in tests/fixtures.
+#
+#   WIRE=target/wire scripts/smoke.sh
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+wire="${WIRE:-$root/target/wire}"
+fixtures="$root/tests/fixtures"
+fail=0
+
+check() { # NAME EXPECTED-STATUS NEEDLE -- ARGS...
+  local name="$1" want="$2" needle="$3"; shift 4
+  local out status=0
+  out="$("$wire" "$@" 2>&1)" || status=$?
+  if [[ "$status" != "$want" ]]; then
+    echo "FAIL $name: exit $status, want $want"; echo "$out" | sed 's/^/    /'; fail=1; return
+  fi
+  if [[ -n "$needle" ]] && ! grep -qF -- "$needle" <<<"$out"; then
+    echo "FAIL $name: output lacks '$needle'"; echo "$out" | sed 's/^/    /'; fail=1; return
+  fi
+  echo "ok   $name"
+}
+
+cd "$fixtures/basic"
+check "version" 0 "wire " -- --version
+check "list marks the default" 0 "* app" -- --list
+check "graph draws the tree" 0 "└─ test  [coil.test]" -- --graph dist
+check "dot" 0 '"app" -> "schemas";' -- --graph --dot app
+check "dry run orders needs first" 0 "[1/3] schemas" -- -n app
+check "profile overrides vars" 0 "opt = 0" -- -n app -p dev
+check "set overrides vars" 0 "opt = 1" -- -n app -s opt=1
+check "unknown recipe exits 2" 2 "no recipe" -- nope
+check "unknown profile exits 2" 2 "no profile" -- -n app -p nope
+
+# Found from a subdirectory.
+mkdir -p "$fixtures/basic/sub/dir"
+cd "$fixtures/basic/sub/dir"
+check "wire.toml found upward" 0 "* app" -- --list
+cd "$fixtures/basic"
+rm -rf "$fixtures/basic/sub"
+
+# Errors carry the file and line.
+tmp="$(mktemp -d)"
+printf '[recipe.a]\nrun = "x"\nrnu = "y"\n' > "$tmp/wire.toml"
+check "unknown key names its line" 2 "wire.toml:3:" -- -f "$tmp/wire.toml" a
+printf '[recipe.a]\nneeds = ["b"]\n[recipe.b]\nneeds = ["a"]\n' > "$tmp/wire.toml"
+check "cycle" 2 "a -> b -> a" -- -f "$tmp/wire.toml" a
+rm -rf "$tmp"
+
+exit "$fail"

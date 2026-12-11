@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push to a pull request cancels that PR's older runs. Runs on the
+# default branch are never cancelled once started.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev build-essential
+
+      # spool and coil come from their `edge` releases (snapshots of main,
+      # rebuilt after every green CI run there): no Rust toolchain and no
+      # coil source build.
+      - name: Build wire with spool and coil edge
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/self_build.sh x86_64-unknown-linux-gnu target/wire edge 2> build.log || { cat build.log; exit 1; }
+          cat build.log
+          echo "SPOOL=$(sed -n 's/^spool: //p' build.log | tail -1)" >> "$GITHUB_ENV"
+
+      - name: Format
+        run: '"$SPOOL" fmt --check src tests wire.coil'
+
+      - name: Unit tests
+        run: '"$SPOOL" test'
+
+      - name: Smoke tests
+        run: WIRE="$PWD/target/wire" scripts/smoke.sh
+
+  # The musl build edge.yml publishes, inside Alpine (JavaScript actions
+  # cannot run in an Alpine job container).
+  musl:
+    name: build (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build wire (Alpine)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          docker run --rm -e GITHUB_TOKEN -v "$PWD":/src -w /src alpine:3.22 sh -c '
+            set -eu
+            apk add --no-cache bash build-base curl git libffi tar
+            git config --global --add safe.directory "*"
+            scripts/self_build.sh x86_64-unknown-linux-musl target/wire edge
+            WIRE=/src/target/wire scripts/smoke.sh
+          '

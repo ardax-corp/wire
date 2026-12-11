@@ -1,0 +1,42 @@
+[wire]
+version = 1
+default = "app"
+
+[vars]
+opt = "3"
+out = "target"
+bin = "${out}/bin"
+
+[profile.dev]
+opt = "0"
+
+[env]
+pass = ["PATH", "HOME"]
+set = { LANG = "C" }
+
+[recipe.schemas]
+description = "Generate Coil from the JSON schemas"
+in  = ["schema/**/*.json", "tools/gen.coil"]
+out = ["src/gen/schema.coil"]
+run = ["coil tools/gen.coil -- schema src/gen"]
+
+[recipe.app]
+description = "The app, native"
+use   = "coil.exe"
+entry = "src/main.coil"
+needs = ["schemas", "assets"]
+opt   = "${opt}"
+out   = ["${bin}/app"]
+
+[recipe.assets]
+use  = "copy"
+from = "assets"
+to   = "${out}/assets"
+
+[recipe.test]
+use   = "coil.test"
+paths = ["tests"]
+needs = ["schemas"]
+
+[recipe.dist]
+needs = ["app", "test"]
