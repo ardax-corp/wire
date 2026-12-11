@@ -14,8 +14,9 @@ wire -n app -p dev   # what would run, with [profile.dev]
 
 `coil wire …` and `spool wire …` will forward to it.
 
-> Status: early. Recipes and the built-in steps build, cached and in
-> parallel; `--watch`, `--init` and a shared output store land next.
+> Status: early, but complete for v1: recipes and built-in steps build
+> cached, in parallel, with an output store, `--strict`, `--watch`,
+> `--init` and shell completions.
 
 ## wire.toml
 
@@ -112,8 +113,16 @@ wire [RECIPE...] [flags]
   -j, --jobs N           run up to N recipes at once (default: the CPUs)
   -k, --keep-going       after a failure, build what does not depend on it
       --plain            no progress line, even on a terminal
+      --strict           one job at a time; fail a step that writes outside its out
+  -w, --watch            build, then build again whenever a file changes
+      --init             write a wire.toml for the spool project here
+      --completions SH   tab completion for bash, zsh or fish
+      --names            the recipe names, one per line
   -q, --quiet / -v, --verbose
 ```
+
+Tab completion: `eval "$(wire --completions bash)"` (or `zsh`), or
+`wire --completions fish | source`.
 
 Exit status: 0 done, 1 a step failed, 2 a bad command line or `wire.toml`.
 
@@ -146,6 +155,28 @@ wire keeps this in `.wire/` next to `wire.toml`: `state` (each recipe's
 key, output hash and the facts behind them, for `--why`) and `stat` (file
 hashes by size and mtime, so unchanged files are not read again; a file
 modified in the second it was hashed is read again next time).
+
+### The output store
+
+After a recipe builds, wire keeps a copy of its outputs in `.wire/cas/`,
+by content. When a recipe's key matches one it built before (you switched
+branches and back, or undid an edit), wire puts those outputs back instead
+of running it. Files over 64 MiB are not kept unless the recipe says
+`cas = true`; `cas = false` keeps nothing. After each build the store is cut
+to `[wire] cas_limit_mb` (2048 by default; 0 turns it off), dropping what was
+used least recently. `wire --clean` empties it.
+
+### Undeclared writes
+
+wire does not sandbox steps. `wire --strict` (for CI) runs one step at a
+time, compares the project tree before and after each, and fails a step
+that added, changed or removed a file outside its `out`.
+
+### Watching
+
+`wire -w RECIPE` builds, then checks the project every 500 ms and builds
+again when a file other than a declared output changes (polling: Coil has
+no file-watch API yet).
 
 ## Building
 
