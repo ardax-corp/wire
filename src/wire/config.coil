@@ -48,6 +48,7 @@ fn recipe_keys() -> Vec<string> {
         "env",
         "always",
         "target",
+        "cas",
     ];
 }
 
@@ -81,6 +82,9 @@ class Recipe {
     pub params: Vec<(string, Vec<string>)>,
     /// Line of the `[recipe.NAME]` header (0 when not found).
     pub line: int,
+    /// `cas`: 1 keep every output in the store, 0 none, -1 (unset) those
+    /// up to 64 MiB.
+    pub cas: int,
 }
 
 impl Recipe {
@@ -133,6 +137,8 @@ class Config {
     pub recipes: Vec<Recipe>,
     /// Profile names in file order.
     pub profiles: Vec<string>,
+    /// `[wire] cas_limit_mb`: the most the output store keeps.
+    pub cas_limit_mb: int,
 }
 
 impl Config {
@@ -415,6 +421,7 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
 
     // [wire]
     let default = "";
+    let cas_limit_mb = 2048;
     if root.has("wire") {
         let w = root.get("wire");
         let line = header_line(lines, "wire");
@@ -446,8 +453,21 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
                     Result::Ok(s) => s,
                     Result::Err(e) => raise at(path, kl, e),
                 };
+            } else if k == "cas_limit_mb" {
+                if !v.is_int() || v.i < 0 {
+                    raise at(
+                        path,
+                        kl,
+                        "`wire.cas_limit_mb` must be a whole number of MiB (0 turns the store off)",
+                    );
+                }
+                cas_limit_mb = v.i;
             } else {
-                raise at(path, kl, format("unknown key `wire.%s` (expected version, default)", k));
+                raise at(
+                    path,
+                    kl,
+                    format("unknown key `wire.%s` (expected version, default, cas_limit_mb)", k),
+                );
             }
             j = j + 1;
         }
@@ -595,6 +615,7 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
         env_set,
         recipes,
         profiles,
+        cas_limit_mb,
     );
     check_references(cfg, lines)?;
     return cfg;
@@ -636,6 +657,7 @@ fn recipe_of(
     let env: Vec<(string, string)> = Vec::new();
     let always = false;
     let target = "";
+    let cas = -1;
     let params: Vec<(string, Vec<string>)> = Vec::new();
 
     // `use` first: it decides which other keys are allowed.
@@ -734,6 +756,15 @@ fn recipe_of(
                 Result::Ok(x) => x,
                 Result::Err(e) => raise at(path, kl, e),
             };
+        } else if k == "cas" {
+            let on = match bool_of(v, what) {
+                Result::Ok(b) => b,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+            cas = 0;
+            if on {
+                cas = 1;
+            }
         } else if k == "target" {
             target = match string_of(v, what) {
                 Result::Ok(x) => x,
@@ -854,6 +885,7 @@ fn recipe_of(
         target,
         params,
         line,
+        cas,
     );
 }
 
