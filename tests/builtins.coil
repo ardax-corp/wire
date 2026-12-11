@@ -1,0 +1,76 @@
+use tests::assert;
+use wire::builtins::parse_flags;
+use wire::builtins::roots_of;
+use wire::builtins::rel_to;
+use wire::builtins::coil_argv;
+use wire::builtins::SpoolFlags;
+use wire::config::parse;
+use wire::config::new_load_options;
+use wire::config::Config;
+
+fn flags_of(string text) -> SpoolFlags {
+    return match parse_flags(text) {
+        Result::Ok(f) => f,
+        Result::Err(e) => panic e,
+    };
+}
+
+fn config_of(string text) -> Config {
+    return match parse(text, "wire.toml", "/p", new_load_options()) {
+        Result::Ok(c) => c,
+        Result::Err(e) => panic e,
+    };
+}
+
+test("spool's flags JSON is read past other output") {
+    let text = "dependencies not linked yet\n{\"spool\":\"0.2.0\",\"coil\":\"/bin/coil\",\"root\":\"/p\",\"n\":3,\"flags\":[\"--root\",\"/p/src\",\"a \\\"q\\\" \\\\ b\"],\"package\":[]}\n";
+    let f = flags_of(text);
+    assert!(f.coil == "/bin/coil");
+    assert!(f.root == "/p");
+    assert!(f.flags.len() == 3);
+    assert!(f.flags[2] == "a \"q\" \\ b");
+    assert!(f.package.len() == 0);
+    assert!(parse_flags("no json here").is_err());
+}
+
+test("roots and relative paths") {
+    let roots = roots_of(Vec::from(["--root", "/a", "--allow-read", "--root", "/b"]));
+    assert!(roots.len() == 2 && roots[1] == "/b");
+    assert!(rel_to("/p/src/x.coil", "/p") == "src/x.coil");
+    assert!(rel_to("/q/x.coil", "/p") == "/q/x.coil");
+}
+
+test("built-ins read and write what they name") {
+    let cfg = config_of(
+        "[recipe.app]\nuse = \"coil.exe\"\nentry = \"src/main.coil\"\n[recipe.lib]\nuse = \"coil.lib\"\nentry = \"src/lib.coil\"\ntarget = \"aarch64-apple-darwin\"\n[recipe.cp]\nuse = \"copy\"\nfrom = \"assets\"\nto = \"build/assets\"\n[recipe.t]\nuse = \"coil.test\"\n",
+    );
+    let app = cfg.find("app").unwrap_or(cfg.recipes[0]);
+    assert!(app.outputs.len() == 1);
+    assert!(app.outputs[0] == "target/app" || app.outputs[0] == "target/app.exe");
+    assert!(app.inputs[0] == "src/main.coil");
+    let lib = cfg.find("lib").unwrap_or(cfg.recipes[0]);
+    assert!(lib.outputs[0] == "target/aarch64-apple-darwin/liblib.a");
+    let cp = cfg.find("cp").unwrap_or(cfg.recipes[0]);
+    assert!(cp.inputs[0] == "assets" && cp.outputs[0] == "build/assets");
+    let t = cfg.find("t").unwrap_or(cfg.recipes[0]);
+    assert!(t.inputs[0] == "tests" && t.outputs.len() == 0);
+}
+
+test("coil steps run coil with spool's flags") {
+    let cfg = config_of(
+        "[recipe.app]\nuse = \"coil.exe\"\nentry = \"src/main.coil\"\nopt = \"3\"\nflags = [\"--strip-debug\"]\n[recipe.t]\nuse = \"coil.test\"\npaths = [\"tests/a\"]\n",
+    );
+    let f = flags_of(
+        "{\"coil\":\"/bin/coil\",\"root\":\"/p\",\"flags\":[\"--root\",\"/p/src\"],\"package\":[\"--emit\",\"exe\",\"--no-aot\"]}",
+    );
+    let app = cfg.find("app").unwrap_or(cfg.recipes[0]);
+    let a = coil_argv(cfg, app, f);
+    assert!(a[0] == "/bin/coil" && a[1] == "package");
+    assert!(a[2] == "--root" && a[3] == "/p/src");
+    assert!(a[4] == "--no-aot");
+    assert!(a[5] == "-O" && a[6] == "3" && a[7] == "--strip-debug");
+    assert!(a[a.len() - 1] == "/p/src/main.coil");
+    let t = cfg.find("t").unwrap_or(cfg.recipes[0]);
+    let b = coil_argv(cfg, t, f);
+    assert!(b[1] == "test" && b[b.len() - 1] == "/p/tests/a");
+}

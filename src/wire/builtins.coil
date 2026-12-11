@@ -1,0 +1,638 @@
+// The built-in steps: `coil.exe`, `coil.obj`, `coil.lib`, `coil.ccoil`
+// and `coil.test` compile with the flags spool gives coil for the project
+// (`spool flags --json`), so a wire build compiles exactly as `spool build`
+// does; `copy` copies a file or a directory; `fetch` downloads one file and
+// checks its SHA-256.
+use string::{format, to_bytes, from_bytes};
+use text::{Searchable, Joined, Text};
+use env::var;
+use io::fs::{is_dir, is_file, exists, create_dir_all, copy, rename, remove_file};
+use process::{Command, Stdio};
+use io::sync::println;
+use collections::map::HashMap;
+use wire::config::Config;
+use wire::config::Recipe;
+use wire::cache::Dep;
+use wire::cache::StatMemo;
+use wire::glob::expand_patterns;
+use wire::glob::files_of;
+use wire::paths::join;
+use wire::paths::parent;
+use wire::paths::is_absolute;
+use wire::run::run_argv;
+use wire::run::step_env;
+use wire::run::StepResult;
+use wire::run::CmdResult;
+use wire::run::clear_outputs;
+use wire::run::prepare_outputs;
+use wire::run::missing_outputs;
+use wire::run::on_windows;
+use wire::sha256::sha256_file;
+use wire::sha256::sha256_hex;
+
+/// What `spool flags --json` said about the project.
+class SpoolFlags {
+    /// The JSON itself (its hash is part of a step's key).
+    pub raw: string,
+    /// The coil spool runs.
+    pub coil: string,
+    /// The project root (where coil.toml is).
+    pub root: string,
+    /// Module roots and grants.
+    pub flags: Vec<string>,
+    /// `coil package` flags on top of `flags` (for `--for build`).
+    pub package: Vec<string>,
+}
+
+/// `spool flags` answers, by purpose and target, for one run of wire.
+shared class FlagCache {
+    pub keys: Vec<string>,
+    pub values: Vec<SpoolFlags>,
+}
+
+fn new_flag_cache() -> FlagCache {
+    return new FlagCache(Vec::new(), Vec::new());
+}
+
+/// Whether `uses` compiles with coil.
+fn is_coil_step(string uses) -> bool {
+    return uses.starts_with("coil.");
+}
+
+/// The spool to ask: $SPOOL (set by `spool wire`), else `spool` on PATH.
+fn spool_program() -> string {
+    return match var("SPOOL") {
+        Result::Ok(s) => s,
+        Result::Err(_) => "spool",
+    };
+}
+
+impl FlagCache {
+    /// spool's flags for `purpose` (`build` or `test`) and `target`, asked
+    /// once per run from the wire.toml directory.
+    pub fn get(Config cfg, string purpose, string target) -> Result<SpoolFlags, string> {
+        let key = purpose + " " + target;
+        let i = 0;
+        while i < self.keys.len() {
+            if self.keys[i] == key {
+                return self.values[i];
+            }
+            i = i + 1;
+        }
+        let c = Command::new(spool_program());
+        c.arg("flags");
+        c.arg("--json");
+        c.arg("--for");
+        c.arg(purpose);
+        if target.len() > 0 {
+            c.arg("--target");
+            c.arg(target);
+        }
+        c.cwd(cfg.dir);
+        c.stdin(Stdio::Null);
+        let out = match c.output() {
+            Result::Ok(o) => o,
+            Result::Err(_) => raise format(
+                "cannot run `%s flags`: the coil.* steps take their flags from spool (install it, or set SPOOL)",
+                spool_program(),
+            ),
+        };
+        if out.status != 0 {
+            raise format(
+                "`spool flags` failed (exit %i): %s",
+                out.status,
+                (out.stderr + out.stdout).trim(),
+            );
+        }
+        let f = parse_flags(out.stdout)?;
+        self.keys.push(key);
+        self.values.push(f);
+        return f;
+    }
+}
+
+/// The JSON object line of `spool flags --json` output, read.
+fn parse_flags(string text) -> Result<SpoolFlags, string> {
+    let lines = text.split("\n");
+    let raw = "";
+    let i = 0;
+    while i < lines.len() {
+        if lines[i].trim().starts_with("{") {
+            raw = lines[i].trim();
+        }
+        i = i + 1;
+    }
+    if raw.len() == 0 {
+        raise "`spool flags --json` printed no JSON (is spool older than wire? `spool self-update`)";
+    }
+    let obj = parse_object(raw)?;
+    return new SpoolFlags(
+        raw,
+        field_string(obj, "coil"),
+        field_string(obj, "root"),
+        field_list(obj, "flags"),
+        field_list(obj, "package"),
+    );
+}
+
+/// One value of a flat JSON object: a string or a list of strings.
+class JsonField {
+    pub key: string,
+    pub text: string,
+    pub list: Vec<string>,
+}
+
+fn field_string(Vec<JsonField> obj, string key) -> string {
+    let i = 0;
+    while i < obj.len() {
+        if obj[i].key == key {
+            return obj[i].text;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn field_list(Vec<JsonField> obj, string key) -> Vec<string> {
+    let i = 0;
+    while i < obj.len() {
+        if obj[i].key == key {
+            return obj[i].list;
+        }
+        i = i + 1;
+    }
+    let none: Vec<string> = Vec::new();
+    return none;
+}
+
+/// A JSON object whose values are strings, lists of strings, or other
+/// scalars (kept as text). Enough for `spool flags --json`.
+fn parse_object(string s) -> Result<Vec<JsonField>, string> {
+    let b = to_bytes(s);
+    let out: Vec<JsonField> = Vec::new();
+    let p = skip_ws(b, 0);
+    if p >= b.len() || b[p] != ("{" as byte) {
+        raise "`spool flags --json`: expected an object";
+    }
+    p = skip_ws(b, p + 1);
+    while p < b.len() && b[p] != ("}" as byte) {
+        let (key, after_key) = parse_string(b, p)?;
+        p = skip_ws(b, after_key);
+        if p >= b.len() || b[p] != (":" as byte) {
+            raise "`spool flags --json`: expected `:`";
+        }
+        p = skip_ws(b, p + 1);
+        let list: Vec<string> = Vec::new();
+        let text = "";
+        if p < b.len() && b[p] == ("[" as byte) {
+            p = skip_ws(b, p + 1);
+            while p < b.len() && b[p] != ("]" as byte) {
+                let (item, after) = parse_string(b, p)?;
+                list.push(item);
+                p = skip_ws(b, after);
+                if p < b.len() && b[p] == ("," as byte) {
+                    p = skip_ws(b, p + 1);
+                }
+            }
+            p = p + 1;
+        } else if p < b.len() && b[p] == ("\"" as byte) {
+            let (t, after) = parse_string(b, p)?;
+            text = t;
+            p = after;
+        } else {
+            let start = p;
+            while p < b.len() && b[p] != ("," as byte) && b[p] != ("}" as byte) {
+                p = p + 1;
+            }
+            text = from_bytes(slice_bytes(b, start, p)).unwrap_or("").trim();
+        }
+        out.push(new JsonField(key, text, list));
+        p = skip_ws(b, p);
+        if p < b.len() && b[p] == ("," as byte) {
+            p = skip_ws(b, p + 1);
+        }
+    }
+    return out;
+}
+
+fn skip_ws(Vec<byte> b, int p) -> int {
+    while p < b.len() &&
+          (b[p] == (" " as byte) ||
+           b[p] == ("\t" as byte) ||
+           b[p] == ("\n" as byte) ||
+           b[p] == ("\r" as byte)) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn slice_bytes(Vec<byte> b, int from, int to) -> Vec<byte> {
+    let out: Vec<byte> = Vec::new();
+    let i = from;
+    while i < to {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// A JSON string at `p`: its text and the position after it.
+fn parse_string(Vec<byte> b, int p) -> Result<(string, int), string> {
+    if p >= b.len() || b[p] != ("\"" as byte) {
+        raise "`spool flags --json`: expected a string";
+    }
+    let out: Vec<byte> = Vec::new();
+    let i = p + 1;
+    while i < b.len() {
+        let c = b[i];
+        if c == ("\"" as byte) {
+            return (from_bytes(out).unwrap_or(""), i + 1);
+        }
+        if c == ("\\" as byte) && i + 1 < b.len() {
+            let e = b[i + 1];
+            i = i + 2;
+            if e == ("n" as byte) {
+                out.push("\n" as byte);
+            } else if e == ("t" as byte) {
+                out.push("\t" as byte);
+            } else if e == ("r" as byte) {
+                out.push("\r" as byte);
+            } else if e == ("u" as byte) && i + 4 <= b.len() {
+                // Only control characters come escaped this way.
+                let code = hex_value(slice_bytes(b, i, i + 4));
+                out.push(code as byte);
+                i = i + 4;
+            } else {
+                out.push(e);
+            }
+            continue;
+        }
+        out.push(c);
+        i = i + 1;
+    }
+    raise "`spool flags --json`: a string does not end";
+}
+
+fn hex_value(Vec<byte> digits) -> int {
+    let n = 0;
+    let i = 0;
+    while i < digits.len() {
+        let c = digits[i] as int;
+        let v = 0;
+        if c >= 48 && c <= 57 {
+            v = c - 48;
+        } else if c >= 97 && c <= 102 {
+            v = c - 87;
+        } else if c >= 65 && c <= 70 {
+            v = c - 55;
+        }
+        n = n * 16 + v;
+        i = i + 1;
+    }
+    return n;
+}
+
+/// `--root DIR` values of `flags`.
+fn roots_of(Vec<string> flags) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i + 1 < flags.len() {
+        if flags[i] == "--root" {
+            out.push(flags[i + 1]);
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+/// The purpose a `coil.*` step asks spool's flags for.
+fn purpose_of(string uses) -> string {
+    if uses == "coil.test" {
+        return "test";
+    }
+    return "build";
+}
+
+/// Facts a built-in's key needs beyond its `in` files: for `coil.*`,
+/// spool's flags, the coil that compiles, coil.toml and coil.lock, and
+/// every `.coil` file under the project's own module roots (coil writes no
+/// dependency file, so all of them count). Dependencies under spool's cache
+/// are pinned by coil.lock.
+fn builtin_deps(Config cfg, Recipe r, StatMemo memo, FlagCache flags) -> Result<Vec<Dep>, string> {
+    let deps: Vec<Dep> = Vec::new();
+    if !is_coil_step(r.uses) {
+        return deps;
+    }
+    let f = flags.get(cfg, purpose_of(r.uses), r.target)?;
+    deps.push(new Dep("flags", "-", sha256_hex(to_bytes(f.raw))));
+    if f.coil.len() > 0 && is_file(f.coil).unwrap_or(false) {
+        deps.push(new Dep("tool", f.coil, memo.file_hash(f.coil)?));
+    }
+    let meta = ["coil.toml", "coil.lock"];
+    let i = 0;
+    while i < meta.len() {
+        let p = join(f.root, meta[i]);
+        if is_file(p).unwrap_or(false) {
+            deps.push(new Dep("in", rel_to(p, cfg.dir), memo.file_hash(p)?));
+        }
+        i = i + 1;
+    }
+    let roots = roots_of(f.flags);
+    let extra = r.param("roots");
+    i = 0;
+    while i < extra.len() {
+        roots.push(join(cfg.dir, extra[i]));
+        i = i + 1;
+    }
+    let seen: HashMap<string, bool> = HashMap::new();
+    i = 0;
+    while i < roots.len() {
+        let root = roots[i];
+        if inside(root, f.root) && !root.contains("/.spool/") && is_dir(root).unwrap_or(false) {
+            let (files, _) = expand_patterns(root, Vec::from(["**/*.coil"]));
+            let j = 0;
+            while j < files.len() {
+                let p = join(root, files[j]);
+                if !seen.contains(p) {
+                    let _ = seen.insert(p, true);
+                    deps.push(new Dep("in", rel_to(p, cfg.dir), memo.file_hash(p)?));
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return deps;
+}
+
+/// `path` relative to `dir` when it is under it, else `path`.
+fn rel_to(string path, string dir) -> string {
+    if dir.len() > 0 && path.starts_with(dir + "/") {
+        return path.slice(dir.len() + 1, path.len()).unwrap_or(path);
+    }
+    return path;
+}
+
+/// Whether `path` is `dir` or under it.
+fn inside(string path, string dir) -> bool {
+    if dir.len() == 0 {
+        return false;
+    }
+    return path == dir || path.starts_with(dir + "/");
+}
+
+/// Run built-in step `r` (its needs are done; its flags were fetched when
+/// its key was made).
+fn run_builtin(Config cfg, Recipe r, FlagCache flags, bool live, bool verbose) -> StepResult {
+    clear_outputs(cfg, r);
+    if let Result::Err(e) = prepare_outputs(cfg, r) {
+        return new StepResult(e, "");
+    }
+    let res = new StepResult("", "");
+    if r.uses == "copy" {
+        res = copy_step(cfg, r);
+    } else if r.uses == "fetch" {
+        res = fetch_step(cfg, r);
+    } else {
+        res = coil_step(cfg, r, flags, live, verbose);
+    }
+    if res.error.len() > 0 {
+        clear_outputs(cfg, r);
+        return res;
+    }
+    let missing = missing_outputs(cfg, r);
+    if missing.len() > 0 {
+        clear_outputs(cfg, r);
+        return new StepResult(format("it did not write %s", missing.join(", ")), res.log);
+    }
+    return res;
+}
+
+/// The argv of a `coil.*` step.
+fn coil_argv(Config cfg, Recipe r, SpoolFlags f) -> Vec<string> {
+    let coil = f.coil;
+    if coil.len() == 0 {
+        coil = "coil";
+    }
+    let argv: Vec<string> = Vec::new();
+    argv.push(coil);
+    let sub = "package";
+    if r.uses == "coil.ccoil" {
+        sub = "compile";
+    } else if r.uses == "coil.test" {
+        sub = "test";
+    }
+    argv.push(sub);
+    let i = 0;
+    while i < f.flags.len() {
+        argv.push(f.flags[i]);
+        i = i + 1;
+    }
+    if r.uses == "coil.exe" || r.uses == "coil.obj" || r.uses == "coil.lib" {
+        // spool's package flags are for an app; obj and lib pick the emit.
+        let p = f.package;
+        i = 0;
+        while i < p.len() {
+            if p[i] == "--emit" {
+                i = i + 2;
+                continue;
+            }
+            argv.push(p[i]);
+            i = i + 1;
+        }
+        if r.uses == "coil.obj" {
+            argv.push("--emit");
+            argv.push("obj");
+        } else if r.uses == "coil.lib" {
+            argv.push("--emit");
+            argv.push("lib");
+        }
+    }
+    let extra_roots = r.param("roots");
+    i = 0;
+    while i < extra_roots.len() {
+        argv.push("--root");
+        argv.push(join(cfg.dir, extra_roots[i]));
+        i = i + 1;
+    }
+    let opt = r.param_or("opt", "");
+    if opt.len() > 0 && r.uses != "coil.test" {
+        argv.push("-O");
+        argv.push(opt);
+    }
+    let extra = r.param("flags");
+    i = 0;
+    while i < extra.len() {
+        argv.push(extra[i]);
+        i = i + 1;
+    }
+    if r.uses == "coil.test" {
+        let paths: Vec<string> = Vec::new();
+        let given = r.param("paths");
+        i = 0;
+        while i < given.len() {
+            paths.push(given[i]);
+            i = i + 1;
+        }
+        if paths.len() == 0 {
+            paths.push("tests");
+        }
+        i = 0;
+        while i < paths.len() {
+            argv.push(join(cfg.dir, paths[i]));
+            i = i + 1;
+        }
+        return argv;
+    }
+    argv.push("-o");
+    argv.push(join(cfg.dir, r.outputs[0]));
+    argv.push(join(cfg.dir, r.param_or("entry", "")));
+    return argv;
+}
+
+fn coil_step(Config cfg, Recipe r, FlagCache flags, bool live, bool verbose) -> StepResult {
+    let f = match flags.get(cfg, purpose_of(r.uses), r.target) {
+        Result::Ok(f) => f,
+        Result::Err(e) => {
+            return new StepResult(e, "");
+        },
+    };
+    let argv = coil_argv(cfg, r, f);
+    let log: Vec<string> = Vec::new();
+    if verbose {
+        let line = "  $ " + argv.join(" ");
+        if live {
+            let _ = println(line);
+        } else {
+            log.push(line);
+        }
+    }
+    let dir = f.root;
+    if dir.len() == 0 {
+        dir = cfg.dir;
+    }
+    let res = run_argv(argv, dir, step_env(cfg, r), !live);
+    return result_of(argv[1], res, log, verbose);
+}
+
+fn result_of(string what, CmdResult res, Vec<string> log, bool verbose) -> StepResult {
+    if res.error.len() > 0 {
+        return new StepResult(res.error, log.join("\n"));
+    }
+    if res.status != 0 || verbose {
+        if res.stdout.len() > 0 {
+            log.push(res.stdout.trim_end());
+        }
+        if res.stderr.len() > 0 {
+            log.push(res.stderr.trim_end());
+        }
+    }
+    if res.status != 0 {
+        return new StepResult(format("`coil %s` exited with %i", what, res.status), log.join("\n"));
+    }
+    return new StepResult("", log.join("\n"));
+}
+
+/// `copy`: a file to a file, or every file of a directory under `to`.
+fn copy_step(Config cfg, Recipe r) -> StepResult {
+    let from = r.param_or("from", "");
+    let to = r.param_or("to", "");
+    let src = join(cfg.dir, from);
+    let dst = join(cfg.dir, to);
+    if is_file(src).unwrap_or(false) {
+        if let Result::Err(e) = copy(src, dst) {
+            return new StepResult(format("cannot copy %s to %s: %v", from, to, e), "");
+        }
+        return new StepResult("", "");
+    }
+    if !is_dir(src).unwrap_or(false) {
+        return new StepResult(format("%s does not exist", from), "");
+    }
+    let files = files_of(src, "");
+    let i = 0;
+    while i < files.len() {
+        let target = join(dst, files[i]);
+        let _ = create_dir_all(parent(target));
+        if let Result::Err(e) = copy(join(src, files[i]), target) {
+            return new StepResult(format("cannot copy %s/%s: %v", from, files[i], e), "");
+        }
+        i = i + 1;
+    }
+    return new StepResult("", "");
+}
+
+/// `fetch`: download `url` with curl into the one `out`, checked against
+/// `sha256` before it takes the output's name.
+fn fetch_step(Config cfg, Recipe r) -> StepResult {
+    let url = r.param_or("url", "");
+    let want = r.param_or("sha256", "").to_lower();
+    let out = join(cfg.dir, r.outputs[0]);
+    let part = out + ".part";
+    let _ = remove_file(part);
+    let curl = "curl";
+    if on_windows() {
+        curl = "curl.exe";
+    }
+    let argv = Vec::from([curl, "-fsSL", "--retry", "3", "-o", part, url]);
+    let envs = host_env();
+    let res = run_argv(argv, cfg.dir, envs, true);
+    if res.error.len() > 0 {
+        return new StepResult(res.error + " (fetch downloads with curl)", "");
+    }
+    if res.status != 0 {
+        let _ = remove_file(part);
+        return new StepResult(
+            format("downloading %s failed (curl exit %i)", url, res.status),
+            res.stderr.trim_end(),
+        );
+    }
+    let got = match sha256_file(part) {
+        Result::Ok(h) => h,
+        Result::Err(e) => {
+            return new StepResult(e, "");
+        },
+    };
+    if got != want {
+        let _ = remove_file(part);
+        return new StepResult(
+            format("%s has sha256 %s, not the %s wire.toml expects", url, got, want),
+            "",
+        );
+    }
+    if let Result::Err(e) = rename(part, out) {
+        return new StepResult(format("cannot rename %s: %v", part, e), "");
+    }
+    return new StepResult("", "");
+}
+
+/// Downloads need the host's proxy and certificate settings: fetch passes
+/// the variables curl reads, besides PATH and HOME.
+fn host_env() -> Vec<(string, string)> {
+    let names = [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SystemRoot",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    let out: Vec<(string, string)> = Vec::new();
+    let i = 0;
+    while i < names.len() {
+        if let Result::Ok(v) = var(names[i]) {
+            out.push((names[i], v));
+        }
+        i = i + 1;
+    }
+    return out;
+}
