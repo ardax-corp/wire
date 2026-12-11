@@ -35,7 +35,7 @@ mkdir -p "$work"
 spool="$work/spool$exe"
 asset="spool-$triple$exe"
 curl -fsSL --retry 3 --proto '=https' -o "$work/SHA256SUMS" "$base/SHA256SUMS"
-want="$(awk -v f="$asset" '$2 == f { print $1 }' "$work/SHA256SUMS" | tr -d '\r')"
+want="$(tr -d '\r' < "$work/SHA256SUMS" | awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }')"
 if [[ -z "$want" ]]; then
   echo "self_build: the $channel spool release has no $asset" >&2
   exit 1
