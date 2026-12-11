@@ -7,6 +7,7 @@ use string::{format, to_bytes};
 use text::{Searchable, Text, Joined};
 use toml::{Toml, TomlValue, TomlError};
 use io::file::read_text;
+use env::var;
 use wire::vars::{expand, Vars, new_vars};
 
 /// The schema version this wire reads.
@@ -165,11 +166,13 @@ class LoadOptions {
     pub profile: string,
     /// `-s KEY=VALUE`, in order.
     pub sets: Vec<(string, string)>,
+    /// `--target TRIPLE`: the target of `coil.*` steps without their own.
+    pub target: string,
 }
 
 fn new_load_options() -> LoadOptions {
     let sets: Vec<(string, string)> = Vec::new();
-    return new LoadOptions("", sets);
+    return new LoadOptions("", sets, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -574,7 +577,7 @@ fn parse(string text, string path, string dir, LoadOptions opts) -> Result<Confi
             if !body.is_table() {
                 raise at(path, line, format("`recipe.%s` must be a table", name));
             }
-            let r = match recipe_of(path, name, body, vars, lines, line) {
+            let r = match recipe_of(path, name, body, vars, lines, line, opts.target) {
                 Result::Ok(r) => r,
                 Result::Err(e) => raise e,
             };
@@ -620,6 +623,7 @@ fn recipe_of(
     Vars vars,
     Vec<string> lines,
     int line,
+    string cli_target,
 ) -> Result<Recipe, string> {
     let description = "";
     let needs: Vec<string> = Vec::new();
@@ -810,6 +814,31 @@ fn recipe_of(
        params_missing(params, "entry") {
         raise at(path, line, format("recipe `%s`: `use = \"%s\"` needs `entry`", name, uses));
     }
+    // What a built-in reads and writes, as if given in `in` and `out`.
+    if uses.starts_with("coil.") && target.len() == 0 {
+        target = cli_target;
+    }
+    if uses == "copy" {
+        inputs = add_new(inputs, param_value(params, "from"));
+        outputs = add_new(outputs, param_value(params, "to"));
+    }
+    if uses == "coil.exe" || uses == "coil.obj" || uses == "coil.lib" || uses == "coil.ccoil" {
+        inputs = add_new(inputs, param_value(params, "entry"));
+        if outputs.len() == 0 {
+            outputs.push(default_output(uses, name, target));
+        }
+    }
+    if uses == "coil.test" {
+        let paths = param_values(params, "paths");
+        if paths.len() == 0 {
+            paths.push("tests");
+        }
+        let j = 0;
+        while j < paths.len() {
+            inputs = add_new(inputs, paths[j]);
+            j = j + 1;
+        }
+    }
     return new Recipe(
         name,
         description,
@@ -826,6 +855,62 @@ fn recipe_of(
         params,
         line,
     );
+}
+
+/// Where a `coil.*` step writes when the recipe gives no `out`.
+fn default_output(string uses, string name, string target) -> string {
+    let dir = "target/";
+    if target.len() > 0 {
+        dir = "target/" + target + "/";
+    }
+    if uses == "coil.obj" {
+        return dir + name + ".o";
+    }
+    if uses == "coil.lib" {
+        return dir + "lib" + name + ".a";
+    }
+    if uses == "coil.ccoil" {
+        return dir + name + ".ccoil";
+    }
+    if target.contains("windows") || (target.len() == 0 && on_windows_host()) {
+        return dir + name + ".exe";
+    }
+    return dir + name;
+}
+
+fn on_windows_host() -> bool {
+    return match var("OS") {
+        Result::Ok(v) => v == "Windows_NT",
+        Result::Err(_) => false,
+    };
+}
+
+fn param_values(Vec<(string, Vec<string>)> params, string key) -> Vec<string> {
+    let i = 0;
+    while i < params.len() {
+        let (k, v) = params[i];
+        if k == key {
+            return v;
+        }
+        i = i + 1;
+    }
+    let none: Vec<string> = Vec::new();
+    return none;
+}
+
+fn param_value(Vec<(string, Vec<string>)> params, string key) -> string {
+    let v = param_values(params, key);
+    if v.len() == 0 {
+        return "";
+    }
+    return v[0];
+}
+
+fn add_new(Vec<string> xs, string x) -> Vec<string> {
+    if x.len() > 0 && !contains_str(xs, x) {
+        xs.push(x);
+    }
+    return xs;
 }
 
 fn params_missing(Vec<(string, Vec<string>)> params, string key) -> bool {
