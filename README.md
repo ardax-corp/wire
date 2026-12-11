@@ -14,8 +14,8 @@ wire -n app -p dev   # what would run, with [profile.dev]
 
 `coil wire …` and `spool wire …` will forward to it.
 
-> Status: early. Recipes with `run` commands build, in order and cached;
-> parallel builds and the built-in steps land next.
+> Status: early. Recipes with `run` commands build, cached and in
+> parallel; the built-in steps land next.
 
 ## wire.toml
 
@@ -87,11 +87,26 @@ wire [RECIPE...] [flags]
       --why RECIPE       why RECIPE would run, or that it is up to date
   -B, --rebuild          build the named recipes even when up to date
       --clean [RECIPE…]  remove outputs (all, and .wire/, when none named)
+  -j, --jobs N           run up to N recipes at once (default: the CPUs)
   -k, --keep-going       after a failure, build what does not depend on it
+      --plain            no progress line, even on a terminal
   -q, --quiet / -v, --verbose
 ```
 
 Exit status: 0 done, 1 a step failed, 2 a bad command line or `wire.toml`.
+
+## Running
+
+Recipes run as soon as what they need is done, up to `-j` at once (the
+number of CPUs by default). A recipe's output is held until it ends and
+shown in one piece, only when it fails (or with `-v`), so parallel logs do
+not interleave. `-j 1 -v` lets commands write straight to the terminal.
+On a terminal, a progress line shows what is running (`--plain` turns it
+off; it is off with `-q`, `-v` and when `CI` is set).
+
+Ctrl+C reaches the running commands directly (they share wire's process
+group); SIGTERM to wire ends them too. wire then stops, keeping what it
+recorded of the recipes that finished.
 
 ## What gets rebuilt
 

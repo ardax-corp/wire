@@ -98,4 +98,34 @@ if [[ ! -e build/gen.txt && ! -e .wire ]]; then echo "ok   clean leaves no outpu
 cd "$root"
 rm -rf "$tmp"
 
+# Parallel builds.
+tmp="$(mktemp -d)"
+cat > "$tmp/wire.toml" <<'TOML'
+[recipe.a]
+run = "sleep 1"
+[recipe.b]
+run = "sleep 1"
+[recipe.c]
+run = "sleep 1"
+[recipe.all]
+needs = ["a", "b", "c"]
+[recipe.bad]
+run = ["sh -c 'echo boom >&2; exit 2'"]
+[recipe.after]
+needs = ["bad"]
+run = "true"
+[recipe.mix]
+needs = ["after", "a"]
+TOML
+cd "$tmp"
+start=$(date +%s%N)
+check "-j runs recipes at once" 0 "4 ran" -- -j 3 all
+elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+if (( elapsed < 2500 )); then echo "ok   three 1s recipes took ${elapsed}ms with -j 3"; else echo "FAIL three 1s recipes took ${elapsed}ms with -j 3"; fail=1; fi
+check "a failed job's output comes in one block" 1 "--- bad" -- -j 2 -k mix
+check "keep-going still builds the rest" 1 "[3/4] a" -- -j 2 -k mix
+check "--jobs must be at least 1" 2 "at least 1" -- -j 0 all
+cd "$root"
+rm -rf "$tmp"
+
 exit "$fail"
