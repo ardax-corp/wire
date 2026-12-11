@@ -1,0 +1,193 @@
+// Input patterns: `*` (any characters but `/`), `?` (one character) and
+// `**` (any number of directories, as a whole path segment). A pattern
+// with no wildcard names a file, or a directory meaning every file under
+// it. Results are paths relative to the base directory, sorted, without
+// duplicates; `.git`, `.wire` and `.spool` directories are never entered.
+use string::to_bytes;
+use text::{Searchable, Joined};
+use io::fs::{list_dir, is_dir, is_file, exists};
+use collections::sort;
+use wire::paths::join;
+
+/// Whether `p` holds a wildcard.
+fn has_wildcard(string p) -> bool {
+    return p.contains("*") || p.contains("?");
+}
+
+/// Directories a walk never enters.
+fn skipped_dir(string name) -> bool {
+    return name == ".git" || name == ".wire" || name == ".spool";
+}
+
+/// `p` split on `/`, empty and `.` segments dropped.
+fn segments(string p) -> Vec<string> {
+    let parts = p.split("/");
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < parts.len() {
+        if parts[i].len() > 0 && parts[i] != "." {
+            out.push(parts[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Every file under `rel` (a directory relative to `base`), as paths
+/// relative to `base`.
+fn walk(string base, string rel, Vec<string> out) -> Vec<string> {
+    let names = match list_dir(join(base, rel)) {
+        Result::Ok(n) => sort(n),
+        Result::Err(_) => {
+            return out;
+        },
+    };
+    let i = 0;
+    while i < names.len() {
+        let name = names[i];
+        let child = join(rel, name);
+        let full = join(base, child);
+        if is_dir(full).unwrap_or(false) {
+            if !skipped_dir(name) {
+                out = walk(base, child, out);
+            }
+        } else {
+            out.push(child);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Whether one path segment matches a pattern segment (`*`, `?`).
+fn segment_matches(string pat, string s) -> bool {
+    let p = to_bytes(pat);
+    let t = to_bytes(s);
+    let star = "*" as byte;
+    let q = "?" as byte;
+    // Classic two-pointer match with backtracking to the last `*`.
+    let pi = 0;
+    let ti = 0;
+    let star_p = -1;
+    let star_t = 0;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == q || p[pi] == t[ti]) {
+            pi = pi + 1;
+            ti = ti + 1;
+        } else if pi < p.len() && p[pi] == star {
+            star_p = pi;
+            star_t = ti;
+            pi = pi + 1;
+        } else if star_p >= 0 {
+            pi = star_p + 1;
+            star_t = star_t + 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == star {
+        pi = pi + 1;
+    }
+    return pi == p.len();
+}
+
+/// Whether the path segments `s[si..]` match the pattern segments `p[pi..]`.
+fn segments_match(Vec<string> p, int pi, Vec<string> s, int si) -> bool {
+    if pi == p.len() {
+        return si == s.len();
+    }
+    if p[pi] == "**" {
+        // Zero or more whole segments.
+        let k = si;
+        while k <= s.len() {
+            if segments_match(p, pi + 1, s, k) {
+                return true;
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+    if si == s.len() {
+        return false;
+    }
+    if !segment_matches(p[pi], s[si]) {
+        return false;
+    }
+    return segments_match(p, pi + 1, s, si + 1);
+}
+
+/// Whether the relative path `path` matches `pattern`.
+fn matches(string pattern, string path) -> bool {
+    return segments_match(segments(pattern), 0, segments(path), 0);
+}
+
+/// The files `patterns` name under `base`: sorted, each once. A pattern
+/// without wildcards that names nothing is reported in `missing`.
+fn expand_patterns(string base, Vec<string> patterns) -> (Vec<string>, Vec<string>) {
+    let found: Vec<string> = Vec::new();
+    let missing: Vec<string> = Vec::new();
+    let i = 0;
+    while i < patterns.len() {
+        let pat = patterns[i];
+        if !has_wildcard(pat) {
+            let full = join(base, pat);
+            if is_dir(full).unwrap_or(false) {
+                found = walk(base, segments(pat).join("/"), found);
+            } else if exists(full).unwrap_or(false) {
+                found.push(segments(pat).join("/"));
+            } else {
+                missing.push(pat);
+            }
+            i = i + 1;
+            continue;
+        }
+        // Walk from the longest literal prefix, then match the rest.
+        let segs = segments(pat);
+        let prefix: Vec<string> = Vec::new();
+        let j = 0;
+        while j < segs.len() && !has_wildcard(segs[j]) {
+            prefix.push(segs[j]);
+            j = j + 1;
+        }
+        let start = prefix.join("/");
+        let files: Vec<string> = Vec::new();
+        if start.len() == 0 || is_dir(join(base, start)).unwrap_or(false) {
+            files = walk(base, start, files);
+        }
+        let k = 0;
+        while k < files.len() {
+            if segments_match(segs, 0, segments(files[k]), 0) {
+                found.push(files[k]);
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return (dedup_sorted(sort(found)), missing);
+}
+
+fn dedup_sorted(Vec<string> xs) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let i = 0;
+    while i < xs.len() {
+        if out.len() == 0 || out[out.len() - 1] != xs[i] {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Every file under `path` (relative to `base`), or the file itself.
+fn files_of(string base, string path) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    let full = join(base, path);
+    if is_dir(full).unwrap_or(false) {
+        return walk(base, path, out);
+    }
+    if is_file(full).unwrap_or(false) {
+        out.push(path);
+    }
+    return out;
+}
