@@ -1,0 +1,73 @@
+use tests::assert;
+use text::Searchable;
+use wire::config::parse;
+use wire::config::new_load_options;
+use wire::config::Config;
+use wire::graph::build_order;
+use wire::graph::tree;
+use wire::graph::dot;
+
+fn cfg_of(string text) -> Result<Config, string> {
+    return parse(text, "wire.toml", ".", new_load_options())?;
+}
+
+const DIAMOND = "[recipe.a]
+needs = [\"b\", \"c\"]
+[recipe.b]
+needs = [\"d\"]
+run = \"b\"
+[recipe.c]
+needs = [\"d\"]
+run = \"c\"
+[recipe.d]
+run = \"d\"
+";
+
+test("build order puts needs first, each once") {
+    let c = cfg_of(DIAMOND)?;
+    let o = build_order(c, ["a"])?;
+    assert!(o.len() == 4);
+    assert!(o[0] == "d" && o[1] == "b" && o[2] == "c" && o[3] == "a");
+}
+
+test("several roots share their needs") {
+    let c = cfg_of(DIAMOND)?;
+    let o = build_order(c, ["c", "b"])?;
+    assert!(o.len() == 3);
+    assert!(o[0] == "d" && o[1] == "c" && o[2] == "b");
+}
+
+test("a cycle is printed") {
+    let c = cfg_of(
+        "[recipe.x]\nneeds = [\"y\"]\n[recipe.y]\nneeds = [\"z\"]\n[recipe.z]\nneeds = [\"x\"]\n",
+    )?;
+    let e = match build_order(c, ["x"]) {
+        Result::Ok(_) => "",
+        Result::Err(m) => m,
+    };
+    assert!(e.contains("x -> y -> z -> x"));
+}
+
+test("an unknown root is an error") {
+    let c = cfg_of(DIAMOND)?;
+    let failed = match build_order(c, ["zz"]) {
+        Result::Ok(_) => false,
+        Result::Err(m) => m.contains("no recipe `zz`"),
+    };
+    assert!(failed);
+}
+
+test("tree marks a repeated recipe") {
+    let c = cfg_of(DIAMOND)?;
+    let t = tree(c, ["a"])?;
+    assert!(t.contains("a  [group]"));
+    assert!(t.contains("└─ c"));
+    assert!(t.split("\n").len() == 5);
+}
+
+test("dot lists edges from a recipe to its needs") {
+    let c = cfg_of(DIAMOND)?;
+    let d = dot(c, ["a"])?;
+    assert!(d.contains("\"a\" -> \"b\";"));
+    assert!(d.contains("\"b\" -> \"d\";"));
+}
