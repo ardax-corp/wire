@@ -1,0 +1,203 @@
+// A recipe's key: a hash over everything that decides what it builds.
+// Its inputs' contents, the output hashes of the recipes it needs (so a
+// need that rebuilt to the same bytes changes nothing downstream), its own
+// definition, its environment and the programs it runs.
+use string::{format, to_bytes};
+use text::{Searchable, Joined};
+use io::fs::{is_file, is_dir};
+use collections::map::HashMap;
+use wire::config::Config;
+use wire::config::Recipe;
+use wire::cache::Dep;
+use wire::cache::StatMemo;
+use wire::glob::expand_patterns;
+use wire::glob::files_of;
+use wire::run::step_env;
+use wire::run::step_dir;
+use wire::run::argv_of;
+use wire::run::on_windows;
+use wire::paths::join;
+use wire::paths::is_absolute;
+use wire::sha256::sha256_hex;
+
+/// The definition of `r` as text: every field that changes what it does.
+fn definition(Recipe r) -> string {
+    let lines: Vec<string> = Vec::new();
+    lines.push("needs " + r.needs.join(" "));
+    lines.push("in " + r.inputs.join(" "));
+    lines.push("out " + r.outputs.join(" "));
+    lines.push("use " + r.uses);
+    lines.push("cwd " + r.cwd);
+    lines.push("target " + r.target);
+    if r.shell {
+        lines.push("shell");
+    }
+    if r.always {
+        lines.push("always");
+    }
+    let i = 0;
+    while i < r.run.len() {
+        lines.push("run " + r.run[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < r.params.len() {
+        let (k, v) = r.params[i];
+        lines.push("param " + k + " " + v.join("\t"));
+        i = i + 1;
+    }
+    return lines.join("\n");
+}
+
+fn hash_text(string s) -> string {
+    return sha256_hex(to_bytes(s));
+}
+
+/// Whether `r` is rebuilt every time it is asked for: `always = true`, or
+/// a command with neither inputs nor outputs (nothing to compare).
+fn always_runs(Recipe r) -> bool {
+    if r.always {
+        return true;
+    }
+    return r.run.len() > 0 && r.inputs.len() == 0 && r.outputs.len() == 0;
+}
+
+/// The program `cmd` starts, as a path, or the bare name when it is not
+/// found on `path_var`.
+fn resolve_tool(string program, string dir, string path_var) -> string {
+    if program.contains("/") || program.contains("\\") {
+        if is_absolute(program) {
+            return program;
+        }
+        return join(dir, program);
+    }
+    let sep = ":";
+    if on_windows() {
+        sep = ";";
+    }
+    let dirs = path_var.split(sep);
+    let i = 0;
+    while i < dirs.len() {
+        if dirs[i].len() > 0 {
+            let cand = join(dirs[i], program);
+            if is_file(cand).unwrap_or(false) {
+                return cand;
+            }
+            if on_windows() && is_file(cand + ".exe").unwrap_or(false) {
+                return cand + ".exe";
+            }
+        }
+        i = i + 1;
+    }
+    return program;
+}
+
+fn lookup(Vec<(string, string)> envs, string k) -> string {
+    let i = 0;
+    while i < envs.len() {
+        let (a, v) = envs[i];
+        if a == k {
+            return v;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// The facts `r`'s key is made from, given the output hashes of the
+/// recipes it needs. Fails when a literal input does not exist.
+fn deps_of(
+    Config cfg,
+    Recipe r,
+    StatMemo memo,
+    HashMap<string, string> need_out,
+) -> Result<Vec<Dep>, string> {
+    let deps: Vec<Dep> = Vec::new();
+    deps.push(new Dep("def", "-", hash_text(definition(r))));
+    let envs = step_env(cfg, r);
+    let env_lines: Vec<string> = Vec::new();
+    let i = 0;
+    while i < envs.len() {
+        let (k, v) = envs[i];
+        env_lines.push(k + "=" + v);
+        i = i + 1;
+    }
+    deps.push(new Dep("env", "-", hash_text(env_lines.join("\n"))));
+
+    // Programs the commands start.
+    let dir = step_dir(cfg, r);
+    let path_var = lookup(envs, "PATH");
+    let tools: Vec<string> = Vec::new();
+    i = 0;
+    while i < r.run.len() {
+        let argv = match argv_of(r.run[i], r.shell) {
+            Result::Ok(a) => a,
+            Result::Err(e) => raise format("`%s`: %s", r.run[i], e),
+        };
+        let tool = resolve_tool(argv[0], dir, path_var);
+        if !contains(tools, tool) {
+            tools.push(tool);
+            let h = "missing";
+            if is_file(tool).unwrap_or(false) {
+                h = memo.file_hash(tool)?;
+            }
+            deps.push(new Dep("tool", tool, h));
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < r.needs.len() {
+        let h = need_out.get_or(r.needs[i], "none");
+        deps.push(new Dep("need", r.needs[i], h));
+        i = i + 1;
+    }
+
+    let (files, missing) = expand_patterns(cfg.dir, r.inputs);
+    if missing.len() > 0 {
+        raise format("input %s does not exist", missing.join(", "));
+    }
+    i = 0;
+    while i < files.len() {
+        let h = memo.file_hash(join(cfg.dir, files[i]))?;
+        deps.push(new Dep("in", files[i], h));
+        i = i + 1;
+    }
+    return deps;
+}
+
+/// A hash over every file of `r`'s declared outputs (a directory counts
+/// as every file under it), or "" when one of them is missing. A recipe
+/// without outputs passes its key on instead.
+fn outputs_hash(Config cfg, Recipe r, StatMemo memo, string key) -> Result<string, string> {
+    if r.outputs.len() == 0 {
+        return key;
+    }
+    let lines: Vec<string> = Vec::new();
+    let i = 0;
+    while i < r.outputs.len() {
+        let full = join(cfg.dir, r.outputs[i]);
+        if !is_file(full).unwrap_or(false) && !is_dir(full).unwrap_or(false) {
+            return "";
+        }
+        let files = files_of(cfg.dir, r.outputs[i]);
+        let j = 0;
+        while j < files.len() {
+            lines.push(memo.file_hash(join(cfg.dir, files[j]))? + " " + files[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return hash_text(lines.join("\n"));
+}
+
+fn contains(Vec<string> xs, string x) -> bool {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
