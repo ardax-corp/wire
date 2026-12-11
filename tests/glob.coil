@@ -4,8 +4,9 @@ use io::fs::remove_dir_all;
 use io::file::write_text;
 use wire::glob::{matches, expand_patterns, files_of};
 
-fn tree() -> string {
-    let base = "/tmp/wire_glob_test";
+// Tests in a file run in parallel: each gets its own tree.
+fn tree(string name) -> string {
+    let base = "/tmp/wire_glob_test_" + name;
     let _ = remove_dir_all(base);
     let _ = create_dir_all(base + "/src/a/b");
     let _ = create_dir_all(base + "/.git");
@@ -34,7 +35,7 @@ test("double star spans directories") {
 }
 
 test("patterns expand to sorted files and report missing literals") {
-    let base = tree();
+    let base = tree("expand");
     let (found, missing) = expand_patterns(
         base,
         Vec::from(["src/**/*.coil", "top.coil", "src/main.coil", "nope.txt"]),
@@ -48,7 +49,7 @@ test("patterns expand to sorted files and report missing literals") {
 }
 
 test("a directory means every file under it, skipping .git") {
-    let base = tree();
+    let base = tree("dirs");
     let (found, _) = expand_patterns(base, Vec::from(["src/a"]));
     assert!(found.len() == 3);
     let (all, _) = expand_patterns(base, Vec::from(["**"]));
