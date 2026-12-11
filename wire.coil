@@ -1,0 +1,331 @@
+// wire: run the recipes in a wire.toml as a build graph.
+//
+//   wire [RECIPE...] [flags]
+//
+// Positional arguments are always recipe names; everything else is a flag,
+// so a recipe may be called anything (`test`, `clean`) without clashing
+// with a verb.
+use env::{args, cwd, exit};
+use io::sync::{println, eprintln};
+use string::format;
+use text::{Joined, Searchable, Text};
+use cli::args::{Command, Parsed, Matches, command, parse_args, error_message};
+use wire::config::Config;
+use wire::config::Recipe;
+use wire::config::LoadOptions;
+use wire::config::load;
+use wire::config::new_load_options;
+use wire::graph::build_order;
+use wire::graph::tree;
+use wire::graph::dot;
+use wire::paths::find_upward;
+use wire::paths::parent;
+use wire::paths::join;
+use wire::version::wire_version;
+
+/// Exit status: a bad command line or wire.toml.
+const EXIT_USAGE = 2;
+
+/// Exit status: a step failed.
+const EXIT_FAILED = 1;
+
+fn cli() -> Command {
+    return command(
+        "wire",
+        "Build the recipes of a wire.toml, in order, each only when its inputs changed.",
+    )
+        .version(wire_version())
+        .rest("recipes", "Recipes to build (default: [wire].default)", false)
+        .option("profile", "p", "NAME", "Apply [profile.NAME] over [vars]")
+        .multi("set", "s", "KEY=VALUE", "Override one variable")
+        .option("file", "f", "PATH", "Use this wire.toml (default: search upward from here)")
+        .flag("list", "l", "List the recipes with their descriptions")
+        .flag("graph", "g", "Print the dependency tree of the recipes (all roots when none named)")
+        .flag("dot", "", "With --graph: print it as Graphviz dot")
+        .flag("dry-run", "n", "Print what would run, in order, and run nothing")
+        .flag("quiet", "q", "Print only failures")
+        .flag("verbose", "v", "Print every step's command and output");
+}
+
+fn say(string s) {
+    let _ = println(s);
+}
+
+fn warn(string s) {
+    let _ = eprintln(s);
+}
+
+/// `KEY=VALUE` pairs from `--set`.
+fn parse_sets(Vec<string> raw) -> Result<Vec<(string, string)>, string> {
+    let out: Vec<(string, string)> = Vec::new();
+    let i = 0;
+    while i < raw.len() {
+        let kv = match raw[i].split_once("=") {
+            Option::Some(p) => p,
+            Option::None => raise format("--set `%s`: expected KEY=VALUE", raw[i]),
+        };
+        let (k, v) = kv;
+        if k.trim().len() == 0 {
+            raise format("--set `%s`: the key is empty", raw[i]);
+        }
+        out.push((k.trim(), v));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The wire.toml to read: `--file`, else the nearest one upward.
+fn locate(Matches m) -> Result<(string, string), string> {
+    let here = match cwd() {
+        Result::Ok(d) => d,
+        Result::Err(_) => ".",
+    };
+    let path = match m.value("file") {
+        Option::Some(f) => join(here, f),
+        Option::None => match find_upward(here, "wire.toml") {
+            Option::Some(p) => p,
+            Option::None => raise format(
+                "no wire.toml in %s or a directory above it (wire --file PATH names one)",
+                here,
+            ),
+        },
+    };
+    let dir = parent(path);
+    if dir.len() == 0 {
+        dir = here;
+    }
+    return (path, dir);
+}
+
+/// `wire --list`: name, built-in or group, description; the default marked.
+fn list(Config cfg) -> string {
+    let width = 0;
+    let i = 0;
+    while i < cfg.recipes.len() {
+        if cfg.recipes[i].name.len() > width {
+            width = cfg.recipes[i].name.len();
+        }
+        i = i + 1;
+    }
+    let out: Vec<string> = Vec::new();
+    i = 0;
+    while i < cfg.recipes.len() {
+        let r = cfg.recipes[i];
+        let mark = "  ";
+        if r.name == cfg.default {
+            mark = "* ";
+        }
+        let kind = r.uses;
+        if kind.len() == 0 {
+            if r.is_alias() {
+                kind = "group";
+            } else {
+                kind = "run";
+            }
+        }
+        let line = mark + r.name.pad_right(width, " ") + "  " + kind.pad_right(10, " ");
+        if r.description.len() > 0 {
+            line = line + "  " + r.description;
+        }
+        out.push(line.trim_end());
+        i = i + 1;
+    }
+    if cfg.recipes.len() == 0 {
+        return format("%s defines no recipes", cfg.path);
+    }
+    if cfg.default.len() > 0 {
+        out.push("");
+        out.push(format("* default: `wire` alone builds %s", cfg.default));
+    }
+    return out.join("\n");
+}
+
+/// The recipes named on the command line, or the default.
+fn requested(Config cfg, Matches m) -> Result<Vec<string>, string> {
+    let names = m.values("recipes");
+    if names.len() > 0 {
+        return names;
+    }
+    if cfg.default.len() == 0 {
+        raise format(
+            "no recipe named and %s sets no [wire] default; `wire --list` shows the recipes",
+            cfg.path,
+        );
+    }
+    return [cfg.default];
+}
+
+/// What one recipe would do, for `--dry-run`.
+fn describe(Recipe r) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    if r.uses.len() > 0 {
+        out.push(format("  use %s", r.uses));
+        let i = 0;
+        while i < r.params.len() {
+            let (k, v) = r.params[i];
+            out.push(format("    %s = %s", k, v.join(" ")));
+            i = i + 1;
+        }
+    }
+    let i = 0;
+    while i < r.run.len() {
+        out.push("  $ " + r.run[i]);
+        i = i + 1;
+    }
+    if r.outputs.len() > 0 {
+        out.push("  -> " + r.outputs.join(", "));
+    }
+    return out;
+}
+
+fn run(Vec<string> argv) -> int {
+    let c = cli();
+    let m = match parse_args(c, argv) {
+        Result::Ok(Parsed::Matches(m)) => m,
+        Result::Ok(Parsed::Help(text)) => {
+            say(text);
+            return 0;
+        },
+        Result::Ok(Parsed::Version(text)) => {
+            say(text);
+            return 0;
+        },
+        Result::Err(e) => {
+            warn(error_message(c, e));
+            return EXIT_USAGE;
+        },
+    };
+    let opts = new_load_options();
+    opts.profile = m.value_or("profile", "");
+    opts.sets = match parse_sets(m.values("set")) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            warn("error: " + e);
+            return EXIT_USAGE;
+        },
+    };
+    let (path, dir) = match locate(m) {
+        Result::Ok(x) => x,
+        Result::Err(e) => {
+            warn("error: " + e);
+            return EXIT_USAGE;
+        },
+    };
+    let cfg = match load(path, dir, opts) {
+        Result::Ok(c) => c,
+        Result::Err(e) => {
+            warn("error: " + e);
+            return EXIT_USAGE;
+        },
+    };
+
+    if m.flag("list") {
+        say(list(cfg));
+        return 0;
+    }
+    if m.flag("graph") {
+        let roots = m.values("recipes");
+        let text = "";
+        if m.flag("dot") {
+            text = match dot(cfg, roots) {
+                Result::Ok(t) => t,
+                Result::Err(e) => {
+                    warn("error: " + e);
+                    return EXIT_USAGE;
+                },
+            };
+        } else {
+            if roots.len() == 0 {
+                roots = graph_roots(cfg);
+            }
+            text = match tree(cfg, roots) {
+                Result::Ok(t) => t,
+                Result::Err(e) => {
+                    warn("error: " + e);
+                    return EXIT_USAGE;
+                },
+            };
+        }
+        say(text);
+        return 0;
+    }
+
+    let wanted = match requested(cfg, m) {
+        Result::Ok(w) => w,
+        Result::Err(e) => {
+            warn("error: " + e);
+            return EXIT_USAGE;
+        },
+    };
+    let order = match build_order(cfg, wanted) {
+        Result::Ok(o) => o,
+        Result::Err(e) => {
+            warn("error: " + e);
+            return EXIT_USAGE;
+        },
+    };
+    let i = 0;
+    while i < order.len() {
+        if let Option::Some(r) = cfg.find(order[i]) {
+            say(format("[%i/%i] %s", i + 1, order.len(), r.name));
+            let lines = describe(r);
+            let j = 0;
+            while j < lines.len() {
+                say(lines[j]);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if !m.flag("dry-run") {
+        warn("note: running steps is not implemented yet; this was a dry run (-n)");
+    }
+    return 0;
+}
+
+/// Recipes no other recipe needs: the tops of the graph, in file order.
+fn graph_roots(Config cfg) -> Vec<string> {
+    let needed: Vec<string> = Vec::new();
+    let i = 0;
+    while i < cfg.recipes.len() {
+        let j = 0;
+        while j < cfg.recipes[i].needs.len() {
+            needed.push(cfg.recipes[i].needs[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let out: Vec<string> = Vec::new();
+    i = 0;
+    while i < cfg.recipes.len() {
+        let n = cfg.recipes[i].name;
+        let k = 0;
+        let found = false;
+        while k < needed.len() {
+            if needed[k] == n {
+                found = true;
+            }
+            k = k + 1;
+        }
+        if !found {
+            out.push(n);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() {
+    let none: Vec<string> = Vec::new();
+    let argv = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => none,
+    };
+    let rest: Vec<string> = Vec::new();
+    let i = 1;
+    while i < argv.len() {
+        rest.push(argv[i]);
+        i = i + 1;
+    }
+    exit(run(rest));
+}

@@ -1,0 +1,5 @@
+// The wire version (`wire --version`); bumped with each release tag.
+
+fn wire_version() -> string {
+    return "0.1.0";
+}

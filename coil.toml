@@ -1,0 +1,28 @@
+[package]
+name = "wire"
+version = "0.1.0"
+
+[module]
+roots = ["./src"]
+
+# wire is a standalone binary: `spool build` packages wire.coil.
+[entry]
+file = "wire.coil"
+
+[env]
+allow_exit = true
+
+[permissions]
+read = true
+write = true
+env = true
+# wire runs the commands of its recipes with the built-in `process` module.
+exec = true
+
+[dependencies]
+# There is no global stdlib: wire builds against this pin.
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "cff44bb0c41ef887bbc5b4d15974e0e9642a5042" }
+# wire.toml is TOML.
+toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
+# Command-line parsing, colour, progress.
+cli = { git = "https://github.com/ardax-corp/coil-cli.git", rev = "5755dcbef3011e222d011175bd1a5d6ddf9cbbe6" }

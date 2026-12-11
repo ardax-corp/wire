@@ -1,0 +1,202 @@
+// The recipe graph: build order, cycles, and the `--graph` views.
+use string::format;
+use text::{Joined, Searchable};
+use wire::config::{Config, Recipe};
+
+/// The recipes `roots` need, each after everything it needs, every one
+/// once. Needs are visited in the order a recipe lists them, so the order
+/// is the same on every run. A cycle is an error that prints it.
+fn build_order(Config cfg, Vec<string> roots) -> Result<Vec<string>, string> {
+    let done: Vec<string> = Vec::new();
+    let i = 0;
+    while i < roots.len() {
+        if !has(cfg.names(), roots[i]) {
+            raise unknown_recipe(cfg, roots[i]);
+        }
+        let stack: Vec<string> = Vec::new();
+        done = visit(cfg, roots[i], stack, done)?;
+        i = i + 1;
+    }
+    return done;
+}
+
+fn visit(
+    Config cfg,
+    string name,
+    Vec<string> stack,
+    Vec<string> done,
+) -> Result<Vec<string>, string> {
+    if has(done, name) {
+        return done;
+    }
+    if has(stack, name) {
+        let cycle: Vec<string> = Vec::new();
+        let from = index_of(stack, name);
+        let k = from;
+        while k < stack.len() {
+            cycle.push(stack[k]);
+            k = k + 1;
+        }
+        cycle.push(name);
+        raise format("recipes need each other in a cycle: %s", cycle.join(" -> "));
+    }
+    let r = match cfg.find(name) {
+        Option::Some(r) => r,
+        Option::None => raise unknown_recipe(cfg, name),
+    };
+    stack.push(name);
+    let j = 0;
+    while j < r.needs.len() {
+        done = visit(cfg, r.needs[j], stack, done)?;
+        j = j + 1;
+    }
+    let _ = stack.pop();
+    done.push(name);
+    return done;
+}
+
+/// "no recipe `x`" with the closest names and how to list them.
+fn unknown_recipe(Config cfg, string name) -> string {
+    let names = cfg.names();
+    if names.len() == 0 {
+        return format("no recipe `%s`: %s defines no recipes", name, cfg.path);
+    }
+    let close: Vec<string> = Vec::new();
+    let i = 0;
+    while i < names.len() {
+        if near(name, names[i]) {
+            close.push(names[i]);
+        }
+        i = i + 1;
+    }
+    if close.len() > 0 {
+        return format(
+            "no recipe `%s` (did you mean %s?); `wire --list` shows them all",
+            name,
+            close.join(", "),
+        );
+    }
+    return format("no recipe `%s`; `wire --list` shows them all", name);
+}
+
+/// Same length within one change, or one a prefix of the other.
+fn near(string a, string b) -> bool {
+    if a.len() >= 2 && b.len() >= 2 {
+        let la = a.len();
+        let lb = b.len();
+        if la <= lb && prefix_of(a, b) {
+            return true;
+        }
+        if lb <= la && prefix_of(b, a) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn prefix_of(string p, string s) -> bool {
+    return s.starts_with(p);
+}
+
+/// What `tree` has printed so far: one object every level writes to.
+shared class TreeOut {
+    pub lines: Vec<string>,
+    pub seen: Vec<string>,
+}
+
+/// `--graph`: an indented tree under each root. A recipe met again is
+/// printed once more with `(see above)` and not expanded.
+fn tree(Config cfg, Vec<string> roots) -> Result<string, string> {
+    let lines: Vec<string> = Vec::new();
+    let seen: Vec<string> = Vec::new();
+    let acc = new TreeOut(lines, seen);
+    let i = 0;
+    while i < roots.len() {
+        // Cycle check first: a tree of a cycle would never end.
+        let one: Vec<string> = Vec::new();
+        one.push(roots[i]);
+        let _ = build_order(cfg, one)?;
+        tree_lines(cfg, roots[i], "", "", acc);
+        i = i + 1;
+    }
+    return acc.lines.join("\n");
+}
+
+fn tree_lines(Config cfg, string name, string lead, string child_lead, TreeOut acc) {
+    if let Option::Some(r) = cfg.find(name) {
+        let label = name;
+        if r.uses.len() > 0 {
+            label = label + "  [" + r.uses + "]";
+        } else if r.is_alias() && r.needs.len() > 0 {
+            label = label + "  [group]";
+        }
+        if has(acc.seen, name) && r.needs.len() > 0 {
+            acc.lines.push(lead + name + "  (see above)");
+            return;
+        }
+        acc.seen.push(name);
+        acc.lines.push(lead + label);
+        let j = 0;
+        while j < r.needs.len() {
+            let last = j == r.needs.len() - 1;
+            let branch = "├─ ";
+            let next = "│  ";
+            if last {
+                branch = "└─ ";
+                next = "   ";
+            }
+            tree_lines(cfg, r.needs[j], child_lead + branch, child_lead + next, acc);
+            j = j + 1;
+        }
+    }
+}
+
+/// `--graph --dot`: the whole graph (or the roots' part) for Graphviz.
+/// Edges point from a recipe to what it needs.
+fn dot(Config cfg, Vec<string> roots) -> Result<string, string> {
+    let names = cfg.names();
+    if roots.len() > 0 {
+        names = build_order(cfg, roots)?;
+    }
+    let out: Vec<string> = ["digraph wire {", "  rankdir=LR;"];
+    let i = 0;
+    while i < names.len() {
+        out.push(format("  \"%s\";", names[i]));
+        i = i + 1;
+    }
+    i = 0;
+    while i < names.len() {
+        if let Option::Some(r) = cfg.find(names[i]) {
+            let j = 0;
+            while j < r.needs.len() {
+                out.push(format("  \"%s\" -> \"%s\";", r.name, r.needs[j]));
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    out.push("}");
+    return out.join("\n");
+}
+
+fn has(Vec<string> xs, string x) -> bool {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn index_of(Vec<string> xs, string x) -> int {
+    let i = 0;
+    while i < xs.len() {
+        if xs[i] == x {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
