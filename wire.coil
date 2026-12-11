@@ -50,6 +50,9 @@ use io::fs::is_file;
 use io::fs::remove_file;
 use io::fs::remove_dir_all;
 use io::file::read_text;
+use io::file::write_text;
+use clock::sleep_ms;
+use toml::Toml;
 use env::var;
 use conv::parse_int;
 use process::{Command as Process, Stdio};
@@ -64,6 +67,11 @@ use wire::run::run_steps;
 use wire::builtins::FlagCache;
 use wire::builtins::new_flag_cache;
 use wire::builtins::run_builtin;
+use wire::store::restore;
+use wire::store::store_outputs;
+use wire::store::trim_store;
+use wire::snapshot::snapshot;
+use wire::snapshot::differences;
 
 /// Exit status: a bad command line or wire.toml.
 const EXIT_USAGE = 2;
@@ -97,6 +105,15 @@ fn cli() -> Command {
         .option("jobs", "j", "N", "Run up to N recipes at once (default: the number of CPUs)")
         .flag("keep-going", "k", "After a failure, build what does not depend on it")
         .flag("plain", "", "No progress line, even on a terminal")
+        .flag(
+            "strict",
+            "",
+            "One job at a time; a step that writes outside its `out` fails (for CI)",
+        )
+        .flag("watch", "w", "After building, build again whenever a file changes")
+        .flag("init", "", "Write a wire.toml for the spool project here (from coil.toml)")
+        .option("completions", "", "SHELL", "Print a tab-completion script: bash, zsh or fish")
+        .flag("names", "", "Print the recipe names, one per line (for scripts)")
         .flag("quiet", "q", "Print only failures")
         .flag("verbose", "v", "Print every step's command and output");
 }
@@ -249,6 +266,21 @@ fn run(Vec<string> argv) -> int {
             return EXIT_USAGE;
         },
     };
+    if let Option::Some(sh) = m.value("completions") {
+        return match completions(sh) {
+            Result::Ok(text) => {
+                say(text);
+                0
+            },
+            Result::Err(e) => {
+                warn("error: " + e);
+                EXIT_USAGE
+            },
+        };
+    }
+    if m.flag("init") {
+        return init_file();
+    }
     let opts = new_load_options();
     opts.profile = m.value_or("profile", "");
     opts.target = m.value_or("target", "");
@@ -266,6 +298,44 @@ fn run(Vec<string> argv) -> int {
             return EXIT_USAGE;
         },
     };
+    let code = once(m, opts, path, dir);
+    if !m.flag("watch") {
+        return code;
+    }
+    return watch(m, opts, path, dir);
+}
+
+/// `--watch`: after the build, poll the project every 500 ms and build
+/// again when a file other than an output changes. Ctrl+C ends it.
+fn watch(Matches m, LoadOptions opts, string path, string dir) -> int {
+    while !stopping() {
+        let outputs: Vec<string> = Vec::new();
+        if let Result::Ok(cfg) = load(path, dir, opts) {
+            let i = 0;
+            while i < cfg.recipes.len() {
+                let j = 0;
+                while j < cfg.recipes[i].outputs.len() {
+                    outputs.push(cfg.recipes[i].outputs[j]);
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        }
+        say("wire: watching for changes (Ctrl+C stops)");
+        let baseline = snapshot(dir);
+        let changed: Vec<string> = Vec::new();
+        while changed.len() == 0 {
+            sleep_ms(500);
+            changed = differences(baseline, snapshot(dir), outputs);
+        }
+        say("wire: " + first_few(changed, 3) + "; building again");
+        let _ = once(m, opts, path, dir);
+    }
+    return 0;
+}
+
+/// Load the wire.toml and do what the flags ask, once.
+fn once(Matches m, LoadOptions opts, string path, string dir) -> int {
     let cfg = match load(path, dir, opts) {
         Result::Ok(c) => c,
         Result::Err(e) => {
@@ -276,6 +346,10 @@ fn run(Vec<string> argv) -> int {
 
     if m.flag("list") {
         say(list(cfg));
+        return 0;
+    }
+    if m.flag("names") {
+        say(cfg.names().join("\n"));
         return 0;
     }
     if m.flag("graph") {
@@ -346,7 +420,141 @@ fn run(Vec<string> argv) -> int {
     }
     let v = verbosity(m);
     let progress = !m.flag("plain") && v == 0 && stderr_is_tty() && var("CI").is_err();
-    return build(cfg, order, forced, new BuildOpts(jobs, m.flag("keep-going"), v, progress));
+    let strict = m.flag("strict");
+    if strict {
+        jobs = 1;
+    }
+    return build(
+        cfg,
+        order,
+        forced,
+        new BuildOpts(jobs, m.flag("keep-going"), v, progress, strict),
+    );
+}
+
+/// `wire --init`: a wire.toml for the spool project in this directory,
+/// from its coil.toml: the program (or library, or module), its tests,
+/// and `all` for both.
+fn init_file() -> int {
+    let here = match cwd() {
+        Result::Ok(d) => d,
+        Result::Err(_) => ".",
+    };
+    let target = join(here, "wire.toml");
+    if exists(target).unwrap_or(false) {
+        warn("error: wire.toml already exists here");
+        return EXIT_USAGE;
+    }
+    let text = match read_text(join(here, "coil.toml")) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            warn(
+                "error: no coil.toml here: --init writes a wire.toml for a spool project (`spool init` makes one)",
+            );
+            return EXIT_USAGE;
+        },
+    };
+    let toml = match Toml::v1().decode_str(text) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            warn("error: coil.toml does not parse");
+            return EXIT_USAGE;
+        },
+    };
+    let name = "app";
+    let kind = "app";
+    let entry = "src/main.coil";
+    if toml.has("package") {
+        let p = toml.get("package");
+        if p.has("name") && p.get("name").is_string() {
+            name = p.get("name").s;
+        }
+        if p.has("kind") && p.get("kind").is_string() {
+            kind = p.get("kind").s;
+        }
+    }
+    if toml.has("entry") {
+        let e = toml.get("entry");
+        if e.has("file") && e.get("file").is_string() {
+            entry = e.get("file").s;
+        }
+    }
+    let uses = "coil.exe";
+    let what = "The program";
+    if kind == "lib" {
+        uses = "coil.lib";
+        what = "The static library for a C host";
+    } else if kind == "module" {
+        uses = "coil.ccoil";
+        what = "The module archive";
+    }
+    let has_tests = is_dir(join(here, "tests")).unwrap_or(false);
+    let lines: Vec<string> = Vec::new();
+    lines
+        .push(
+            format(
+                "# Recipes for %s: `wire` builds the default, `wire --list` shows them all.",
+                name,
+            ),
+        );
+    lines.push("[wire]");
+    lines.push("version = 1");
+    lines.push("default = \"all\"");
+    lines.push("");
+    lines.push("[vars]");
+    lines.push("opt = \"2\"");
+    lines.push("");
+    lines.push("[profile.release]");
+    lines.push("opt = \"3\"");
+    lines.push("");
+    lines.push(format("[recipe.%s]", name));
+    lines.push(format("description = \"%s\"", what));
+    lines.push(format("use = \"%s\"", uses));
+    lines.push(format("entry = \"%s\"", entry));
+    lines.push("opt = \"${opt}\"");
+    let needs = format("\"%s\"", name);
+    if has_tests {
+        lines.push("");
+        lines.push("[recipe.test]");
+        lines.push("description = \"The tests\"");
+        lines.push("use = \"coil.test\"");
+        needs = needs + ", \"test\"";
+    }
+    lines.push("");
+    lines.push("[recipe.all]");
+    lines.push(format("needs = [%s]", needs));
+    if let Result::Err(e) = write_text(target, lines.join("\n") + "\n") {
+        warn(format("error: cannot write %s: %v", target, e));
+        return EXIT_FAILED;
+    }
+    say("wrote wire.toml; `wire` builds it, `wire --list` shows the recipes");
+    return 0;
+}
+
+/// `wire --completions SHELL`: flags, and recipe names from `wire --names`.
+fn completions(string shell) -> Result<string, string> {
+    let flags = "--profile --set --file --target --list --graph --dot --dry-run --why --rebuild --clean --jobs --keep-going --plain --strict --watch --init --completions --names --quiet --verbose --help --version";
+    if shell == "bash" {
+        return "# wire completion for bash: eval \"$(wire --completions bash)\"\n_wire() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n  case \"$prev\" in\n    -f|--file) COMPREPLY=($(compgen -f -- \"$cur\")); return;;\n    --completions) COMPREPLY=($(compgen -W \"bash zsh fish\" -- \"$cur\")); return;;\n    -p|--profile|-s|--set|-t|--target|-j|--jobs) return;;\n  esac\n  if [[ \"$cur\" == -* ]]; then\n    COMPREPLY=($(compgen -W \"" +
+               flags + "\" -- \"$cur\"))\n  else\n    COMPREPLY=($(compgen -W \"$(wire --names 2>/dev/null)\" -- \"$cur\"))\n  fi\n}\ncomplete -F _wire wire";
+    }
+    if shell == "zsh" {
+        return "#compdef wire\n# wire completion for zsh: eval \"$(wire --completions zsh)\"\n_wire() {\n  if [[ \"$PREFIX\" == -* ]]; then\n    compadd -- " +
+               flags + "\n  else\n    compadd -- ${(f)\"$(wire --names 2>/dev/null)\"}\n  fi\n}\ncompdef _wire wire";
+    }
+    if shell == "fish" {
+        let out: Vec<string> = Vec::new();
+        out.push("# wire completion for fish: wire --completions fish | source");
+        out.push("complete -c wire -f -a '(wire --names 2>/dev/null)'");
+        let names = flags.split(" ");
+        let i = 0;
+        while i < names.len() {
+            out.push("complete -c wire -l " + names[i].slice(2, names[i].len()).unwrap_or(""));
+            i = i + 1;
+        }
+        return out.join("\n");
+    }
+    raise format("--completions `%s`: expected bash, zsh or fish", shell);
 }
 
 /// -1 quiet, 0 normal, 1 verbose.
@@ -658,7 +866,9 @@ fn build(Config cfg, Vec<string> order, Vec<string> forced, BuildOpts o) -> int 
         }
     }
     on_stop_signals();
-    return build_with(cfg, order, forced, o, memo, st);
+    let code = build_with(cfg, order, forced, o, memo, st);
+    trim_store(cfg);
+    return code;
 }
 
 /// Stop the build on Ctrl+C and SIGTERM (unwinding, so `build` saves what
@@ -719,6 +929,9 @@ class BuildOpts {
     pub keep_going: bool,
     pub verbose: int,
     pub progress: bool,
+    /// `--strict`: one job at a time, and a step that writes outside its
+    /// `out` fails.
+    pub strict: bool,
 }
 
 /// The progress line's label: the recipes running now.
@@ -791,6 +1004,7 @@ fn schedule(
         i = i + 1;
     }
     let need_out: HashMap<string, string> = HashMap::new();
+    let before: HashMap<string, string> = HashMap::new();
     let flags = new_flag_cache();
     let done: Channel<(int, StepResult)> = channel(o.jobs + 1);
     let live = o.verbose > 0 && o.jobs == 1;
@@ -798,6 +1012,7 @@ fn schedule(
     let running = 0;
     let finished = 0;
     let ran = 0;
+    let restored = 0;
     let fresh = 0;
     let failures = 0;
     let stop = false;
@@ -868,6 +1083,29 @@ fn schedule(
                     }
                     keys[i] = key;
                     all_deps[i] = deps;
+                    if !contains_name(forced, r.name) && !always_runs(r) {
+                        let back = match restore(cfg, r, key) {
+                            Result::Ok(h) => h,
+                            Result::Err(e) => {
+                                warn("wire: " + e);
+                                ""
+                            },
+                        };
+                        if back.len() > 0 {
+                            let _ = need_out.insert(r.name, back);
+                            st.put(new Entry(r.name, key, back, deps));
+                            status[i] = DONE;
+                            finished = finished + 1;
+                            restored = restored + 1;
+                            bar.clear();
+                            if o.verbose >= 0 {
+                                say(label + "  restored from the store");
+                            }
+                            bar.set(finished);
+                            i = 0;
+                            continue;
+                        }
+                    }
                     bar.clear();
                     if o.verbose >= 0 {
                         say(label);
@@ -876,6 +1114,9 @@ fn schedule(
                         say("  because: " + reasons.join("; "));
                     }
                     st.forget(r.name);
+                    if o.strict {
+                        before = snapshot(cfg.dir);
+                    }
                     status[i] = RUNNING;
                     running = running + 1;
                     let at = i;
@@ -919,11 +1160,20 @@ fn schedule(
         finished = finished + 1;
         let r = recipe_at(cfg, order[at]);
         let err = res.error;
+        if err.len() == 0 && o.strict {
+            let wrote = differences(before, snapshot(cfg.dir), r.outputs);
+            if wrote.len() > 0 {
+                err = "--strict: it wrote outside its `out`: " + first_few(wrote, 8);
+            }
+        }
         if err.len() == 0 {
             match outputs_hash(cfg, r, memo, keys[at]) {
                 Result::Ok(h) => {
                     let _ = need_out.insert(r.name, h);
                     st.put(new Entry(r.name, keys[at], h, all_deps[at]));
+                    if let Result::Err(e) = store_outputs(cfg, r, keys[at], h, memo) {
+                        warn("wire: " + e);
+                    }
                     if let Result::Err(e) = save_state(st, join(wire_dir(cfg), "state")) {
                         warn("wire: " + e);
                     }
@@ -960,17 +1210,38 @@ fn schedule(
     }
     bar.clear();
     if failures > 0 || finished < n {
-        warn(format("error: %i of %i recipes failed or were skipped", n - ran - fresh, n));
+        warn(
+            format("error: %i of %i recipes failed or were skipped", n - ran - restored - fresh, n),
+        );
         return EXIT_FAILED;
     }
     if o.verbose >= 0 {
-        if ran == 0 {
+        let back = "";
+        if restored > 0 {
+            back = format("%i restored, ", restored);
+        }
+        if ran == 0 && restored == 0 {
             say(format("wire: nothing to do, %i up to date", fresh));
         } else {
-            say(format("wire: %i ran, %i up to date", ran, fresh));
+            say(format("wire: %i ran, %s%i up to date", ran, back, fresh));
         }
     }
     return 0;
+}
+
+/// Up to `n` of `xs`, and how many more.
+fn first_few(Vec<string> xs, int n) -> string {
+    let shown: Vec<string> = Vec::new();
+    let i = 0;
+    while i < xs.len() && i < n {
+        shown.push(xs[i]);
+        i = i + 1;
+    }
+    let text = shown.join(", ");
+    if xs.len() > n {
+        text = text + format(" and %i more", xs.len() - n);
+    }
+    return text;
 }
 
 fn recipe_at(Config cfg, string name) -> Recipe {
