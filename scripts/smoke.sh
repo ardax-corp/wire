@@ -65,6 +65,11 @@ out="$(echo typed | SECRET=s3 "$wire" console 2>&1)" && grep -qF "console:typed:
   || { echo "FAIL console gets stdin and the host environment"; echo "$out" | sed 's/^/    /'; fail=1; }
 check "console runs every time" 0 "console = true" -- --why console
 
+# A wire run inside a console recipe keeps what it recorded.
+WIRE_BIN="$wire" check "a nested wire builds" 0 "" -- nested
+check "and the outer run keeps its record" 0 "nothing to do" -- inner
+rm -rf build .wire
+
 # Caching: only what changed runs again.
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/src"
