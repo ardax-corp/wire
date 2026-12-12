@@ -204,6 +204,34 @@ out="$("$wire" --completions bash)"; bash -n <<<"$out" && echo "ok   bash comple
 cd "$root"
 rm -rf "$tmp"
 
+# --watch: a save while a build runs starts the next build.
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/src"
+echo one > "$tmp/src/a.txt"
+cat > "$tmp/wire.toml" <<'TOML'
+[recipe.slow]
+in = ["src/*.txt"]
+out = ["build/a.txt"]
+shell = true
+run = "mkdir -p build && sleep 2 && cp src/a.txt build/a.txt"
+TOML
+(cd "$tmp" && exec "$wire" --watch slow > "$tmp/watch.log" 2>&1) &
+watch_pid=$!
+sleep 1
+echo two > "$tmp/src/a.txt"
+for _ in $(seq 1 40); do
+  [[ "$(cat "$tmp/build/a.txt" 2>/dev/null)" == "two" ]] && break
+  sleep 0.25
+done
+kill -INT "$watch_pid" 2>/dev/null || true
+wait "$watch_pid" 2>/dev/null || true
+if [[ "$(cat "$tmp/build/a.txt" 2>/dev/null)" == "two" ]] && grep -qF "during the build" "$tmp/watch.log"; then
+  echo "ok   --watch rebuilds after a save during a build"
+else
+  echo "FAIL --watch rebuilds after a save during a build"; sed 's/^/    /' "$tmp/watch.log"; fail=1
+fi
+rm -rf "$tmp"
+
 # coil.* steps, with the spool that has `spool flags`.
 spool_bin="${SPOOL:-spool}"
 tmp="$(mktemp -d)"
