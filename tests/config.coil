@@ -116,3 +116,10 @@ test("unknown built-ins are listed") {
     let e = error_of("[recipe.a]\nuse = \"coil.zip\"\n");
     assert!(e.contains("unknown built-in `coil.zip`"));
 }
+
+test("console marks a command recipe; not with use") {
+    let c = cfg_of("[recipe.play]\nrun = \"./game\"\nconsole = true\n", new_load_options())?;
+    assert!(c.recipes[0].console);
+    let e = error_of("[recipe.a]\nuse = \"copy\"\nfrom = \"a\"\nto = \"b\"\nconsole = true\n");
+    assert!(e.contains("`console` is for commands"));
+}

@@ -76,6 +76,7 @@ Keys of a recipe:
 | `use` | A built-in step: `coil.exe`, `coil.ccoil`, `coil.obj`, `coil.lib`, `coil.test`, `copy`, `fetch` |
 | `cwd`, `env` | Working directory and extra variables for this recipe |
 | `always` | Run every time; never cached |
+| `console` | Run a program rather than build something: see [Console recipes](#console-recipes) |
 | `target` | Cross triple for `coil.*` steps |
 
 Built-ins take their own keys: `entry`, `opt`, `flags`, `roots` (`coil.*`),
@@ -146,6 +147,23 @@ off; it is off with `-q`, `-v` and when `CI` is set).
 Ctrl+C reaches the running commands directly (they share wire's process
 group); SIGTERM to wire ends them too. wire then stops, keeping what it
 recorded of the recipes that finished.
+
+### Console recipes
+
+A recipe with `console = true` runs a program for you (a game, a server,
+a REPL, a benchmark) rather than building something. It runs alone, after
+what it needs, with wire's terminal: its output goes straight to the screen,
+it reads wire's stdin, and it sees wire's whole environment (`[env] set`
+and its own `env` on top), so `DISPLAY`, `VK_*` or the program's own
+settings reach it without listing them in `[env] pass`. It is never cached.
+It takes `run` commands only, not `use`.
+
+```toml
+[recipe.play]
+needs = ["app"]
+console = true
+run = ["${out}/app --level 1"]
+```
 
 ## What gets rebuilt
 

@@ -250,12 +250,15 @@ class CmdResult {
 
 /// Run one command. `capture` collects its output (printed by the caller
 /// only when it fails); otherwise it writes to wire's own streams.
+/// `inherit` (console recipes) keeps wire's whole environment and stdin,
+/// with `envs` on top.
 fn run_command(
     string cmd,
     bool shell,
     string dir,
     Vec<(string, string)> envs,
     bool capture,
+    bool inherit,
 ) -> CmdResult {
     let argv = match argv_of(cmd, shell) {
         Result::Ok(a) => a,
@@ -263,18 +266,26 @@ fn run_command(
             return new CmdResult(-1, "", "", e);
         },
     };
-    return run_argv(argv, dir, envs, capture);
+    return run_argv(argv, dir, envs, capture, inherit);
 }
 
 /// Run the program `argv[0]` with the arguments after it, as `run_command`.
-fn run_argv(Vec<string> argv, string dir, Vec<(string, string)> envs, bool capture) -> CmdResult {
+fn run_argv(
+    Vec<string> argv,
+    string dir,
+    Vec<(string, string)> envs,
+    bool capture,
+    bool inherit,
+) -> CmdResult {
     let c = Command::new(argv[0]);
     let i = 1;
     while i < argv.len() {
         c.arg(argv[i]);
         i = i + 1;
     }
-    c.env_clear();
+    if !inherit {
+        c.env_clear();
+    }
     i = 0;
     while i < envs.len() {
         let (k, v) = envs[i];
@@ -282,7 +293,11 @@ fn run_argv(Vec<string> argv, string dir, Vec<(string, string)> envs, bool captu
         i = i + 1;
     }
     c.cwd(dir);
-    c.stdin(Stdio::Null);
+    if inherit {
+        c.stdin(Stdio::Inherit);
+    } else {
+        c.stdin(Stdio::Null);
+    }
     // A SIGTERM to wire ends the steps it started too; Ctrl+C in a terminal
     // reaches them directly, as they share wire's process group.
     c.stop_with_parent(true);
@@ -361,8 +376,8 @@ class StepResult {
 }
 
 /// Run `r`'s commands in order. `live` lets them write to wire's own
-/// streams (one job at a time, with `-v`); otherwise their output is
-/// captured into the result's log. `verbose` adds the commands and the
+/// streams (one job at a time, with `-v`, or a console recipe); otherwise
+/// their output is captured into the result's log. `verbose` adds the commands and the
 /// output of steps that succeeded.
 fn run_steps(Config cfg, Recipe r, bool live, bool verbose) -> StepResult {
     if r.run.len() == 0 {
@@ -385,7 +400,7 @@ fn run_steps(Config cfg, Recipe r, bool live, bool verbose) -> StepResult {
                 log.push("  $ " + cmd);
             }
         }
-        let res = run_command(cmd, r.shell, dir, envs, !live);
+        let res = run_command(cmd, r.shell, dir, envs, !live, r.console);
         if res.error.len() > 0 {
             clear_outputs(cfg, r);
             return new StepResult(res.error, log.join("\n"));
