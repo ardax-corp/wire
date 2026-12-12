@@ -298,40 +298,71 @@ fn run(Vec<string> argv) -> int {
             return EXIT_USAGE;
         },
     };
-    let code = once(m, opts, path, dir);
     if !m.flag("watch") {
-        return code;
+        return once(m, opts, path, dir);
     }
-    return watch(m, opts, path, dir);
+    // Taken before the build, so a file saved while it runs is seen.
+    let before = snapshot(dir);
+    let _ = once(m, opts, path, dir);
+    return watch(m, opts, path, dir, before);
 }
 
 /// `--watch`: after the build, poll the project every 500 ms and build
 /// again when a file other than an output changes. Ctrl+C ends it.
-fn watch(Matches m, LoadOptions opts, string path, string dir) -> int {
+///
+/// `before` is the tree as it was when the last build started. A file that
+/// changed while that build ran (a save during a long step) starts the next
+/// build at once. Only one such build runs in a row: a step that writes
+/// outside its `out` every time would otherwise build forever.
+fn watch(
+    Matches m,
+    LoadOptions opts,
+    string path,
+    string dir,
+    HashMap<string, string> before,
+) -> int {
+    let chained = false;
     while !stopping() {
-        let outputs: Vec<string> = Vec::new();
-        if let Result::Ok(cfg) = load(path, dir, opts) {
-            let i = 0;
-            while i < cfg.recipes.len() {
-                let j = 0;
-                while j < cfg.recipes[i].outputs.len() {
-                    outputs.push(cfg.recipes[i].outputs[j]);
-                    j = j + 1;
-                }
-                i = i + 1;
+        let outputs = declared_outputs(path, dir, opts);
+        let after = snapshot(dir);
+        let changed = differences(before, after, outputs);
+        if changed.len() > 0 && !chained {
+            say("wire: " + first_few(changed, 3) + " during the build; building again");
+            chained = true;
+        } else {
+            chained = false;
+            say("wire: watching for changes (Ctrl+C stops)");
+            changed = Vec::new();
+            while changed.len() == 0 && !stopping() {
+                sleep_ms(500);
+                changed = differences(after, snapshot(dir), outputs);
             }
+            if stopping() {
+                break;
+            }
+            say("wire: " + first_few(changed, 3) + "; building again");
         }
-        say("wire: watching for changes (Ctrl+C stops)");
-        let baseline = snapshot(dir);
-        let changed: Vec<string> = Vec::new();
-        while changed.len() == 0 {
-            sleep_ms(500);
-            changed = differences(baseline, snapshot(dir), outputs);
-        }
-        say("wire: " + first_few(changed, 3) + "; building again");
+        before = snapshot(dir);
         let _ = once(m, opts, path, dir);
     }
     return 0;
+}
+
+/// Every recipe's declared outputs, or none when the wire.toml does not load.
+fn declared_outputs(string path, string dir, LoadOptions opts) -> Vec<string> {
+    let outputs: Vec<string> = Vec::new();
+    if let Result::Ok(cfg) = load(path, dir, opts) {
+        let i = 0;
+        while i < cfg.recipes.len() {
+            let j = 0;
+            while j < cfg.recipes[i].outputs.len() {
+                outputs.push(cfg.recipes[i].outputs[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return outputs;
 }
 
 /// Load the wire.toml and do what the flags ask, once.
