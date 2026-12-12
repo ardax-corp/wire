@@ -513,7 +513,7 @@ fn coil_step(Config cfg, Recipe r, FlagCache flags, bool live, bool verbose) -> 
     if dir.len() == 0 {
         dir = cfg.dir;
     }
-    let res = run_argv(argv, dir, step_env(cfg, r), !live);
+    let res = run_argv(argv, dir, step_env(cfg, r), !live, false);
     return result_of(argv[1], res, log, verbose);
 }
 
@@ -577,7 +577,7 @@ fn fetch_step(Config cfg, Recipe r) -> StepResult {
     }
     let argv = Vec::from([curl, "-fsSL", "--retry", "3", "-o", part, url]);
     let envs = host_env();
-    let res = run_argv(argv, cfg.dir, envs, true);
+    let res = run_argv(argv, cfg.dir, envs, true, false);
     if res.error.len() > 0 {
         return new StepResult(res.error + " (fetch downloads with curl)", "");
     }

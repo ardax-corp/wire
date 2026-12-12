@@ -201,6 +201,9 @@ fn key_of(string version, Vec<Dep> deps) -> string {
 shared class State {
     pub entries: HashMap<string, Entry>,
     pub dirty: bool,
+    /// Recipes this run built or forgot: saving keeps what another wire
+    /// (one a console recipe started, say) recorded for the others.
+    pub touched: HashMap<string, bool>,
 }
 
 impl State {
@@ -210,10 +213,12 @@ impl State {
 
     pub fn put(Entry e) {
         let _ = self.entries.insert(e.name, e);
+        let _ = self.touched.insert(e.name, true);
         self.dirty = true;
     }
 
     pub fn forget(string name) {
+        let _ = self.touched.insert(name, true);
         if self.entries.remove(name) {
             self.dirty = true;
         }
@@ -221,7 +226,7 @@ impl State {
 }
 
 fn empty_state() -> State {
-    return new State(HashMap::new(), false);
+    return new State(HashMap::new(), false, HashMap::new());
 }
 
 /// The state saved at `path`; empty when there is none or it is not one
@@ -276,6 +281,27 @@ fn after(string s, int n) -> string {
 fn save_state(State st, string path) -> Result<(), string> {
     if !st.dirty {
         return;
+    }
+    // What is on disk now wins for the recipes this run did not touch: a
+    // wire run inside this one may have built them meanwhile.
+    let disk = load_state(path);
+    let dn = disk.entries.keys();
+    let k = 0;
+    while k < dn.len() {
+        if !st.touched.contains(dn[k]) {
+            if let Option::Some(e) = disk.entries.get(dn[k]) {
+                let _ = st.entries.insert(dn[k], e);
+            }
+        }
+        k = k + 1;
+    }
+    let mine = st.entries.keys();
+    k = 0;
+    while k < mine.len() {
+        if !st.touched.contains(mine[k]) && !disk.entries.contains(mine[k]) {
+            let _ = st.entries.remove(mine[k]);
+        }
+        k = k + 1;
     }
     let names = sort(st.entries.keys());
     let out: Vec<string> = Vec::new();

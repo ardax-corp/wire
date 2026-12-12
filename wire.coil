@@ -632,7 +632,9 @@ fn stale_reasons(
         return out;
     }
     if always_runs(r) {
-        if r.always {
+        if r.console {
+            out.push("console = true");
+        } else if r.always {
             out.push("always = true");
         } else {
             out.push("it has no `in` or `out`, so it runs every time");
@@ -1047,6 +1049,8 @@ fn schedule(
     let fresh = 0;
     let failures = 0;
     let stop = false;
+    // A console recipe runs alone: nothing starts beside it.
+    let console_running = false;
     while finished < n {
         // Start what can start, in build order.
         let i = 0;
@@ -1089,7 +1093,7 @@ fn schedule(
                 i = 0;
                 continue;
             }
-            if waiting || running >= o.jobs {
+            if waiting || running >= o.jobs || console_running || (r.console && running > 0) {
                 i = i + 1;
                 continue;
             }
@@ -1152,16 +1156,23 @@ fn schedule(
                     running = running + 1;
                     let at = i;
                     let verbose = o.verbose > 0;
-                    let _ = s.spawn(fn () use (cfg, r, done, at, live, verbose, flags) {
+                    let step_live = live || r.console;
+                    if r.console {
+                        console_running = true;
+                        bar.clear();
+                    }
+                    let _ = s.spawn(fn () use (cfg, r, done, at, step_live, verbose, flags) {
                         let res = new StepResult("", "");
                         if r.uses.len() > 0 {
-                            res = run_builtin(cfg, r, flags, live, verbose);
+                            res = run_builtin(cfg, r, flags, step_live, verbose);
                         } else {
-                            res = run_steps(cfg, r, live, verbose);
+                            res = run_steps(cfg, r, step_live, verbose);
                         }
                         let _ = done.send((at, res));
                     });
-                    bar.set_label(running_label(order, status));
+                    if !r.console {
+                        bar.set_label(running_label(order, status));
+                    }
                 },
                 Result::Err(e) => {
                     bar.clear();
@@ -1190,6 +1201,9 @@ fn schedule(
         running = running - 1;
         finished = finished + 1;
         let r = recipe_at(cfg, order[at]);
+        if r.console {
+            console_running = false;
+        }
         let err = res.error;
         if err.len() == 0 && o.strict {
             let wrote = differences(before, snapshot(cfg.dir), r.outputs);

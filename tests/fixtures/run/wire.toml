@@ -31,3 +31,16 @@ run = "true"
 
 [recipe.all]
 needs = ["upper", "env"]
+
+[recipe.console]
+console = true
+env = { GREETING = "hi" }
+run = ["sh -c 'read line; echo \"console:$line:$GREETING:$SECRET\"'"]
+
+[recipe.inner]
+out = ["${out}/inner.txt"]
+run = ["sh -c 'echo inner > ${out}/inner.txt'"]
+
+[recipe.nested]
+console = true
+run = ["sh -c '\"$WIRE_BIN\" -q inner'"]

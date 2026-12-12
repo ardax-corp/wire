@@ -37,6 +37,9 @@ fn definition(Recipe r) -> string {
     if r.always {
         lines.push("always");
     }
+    if r.console {
+        lines.push("console");
+    }
     let i = 0;
     while i < r.run.len() {
         lines.push("run " + r.run[i]);
@@ -55,10 +58,11 @@ fn hash_text(string s) -> string {
     return sha256_hex(to_bytes(s));
 }
 
-/// Whether `r` is rebuilt every time it is asked for: `always = true`, or
-/// a command with neither inputs nor outputs (nothing to compare).
+/// Whether `r` is rebuilt every time it is asked for: `always = true`,
+/// `console = true`, or a command with neither inputs nor outputs (nothing
+/// to compare).
 fn always_runs(Recipe r) -> bool {
-    if r.always {
+    if r.always || r.console {
         return true;
     }
     return r.run.len() > 0 && r.inputs.len() == 0 && r.outputs.len() == 0;

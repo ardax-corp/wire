@@ -49,6 +49,7 @@ fn recipe_keys() -> Vec<string> {
         "always",
         "target",
         "cas",
+        "console",
     ];
 }
 
@@ -85,6 +86,10 @@ class Recipe {
     /// `cas`: 1 keep every output in the store, 0 none, -1 (unset) those
     /// up to 64 MiB.
     pub cas: int,
+    /// `console`: runs alone, never cached, on wire's own terminal (stdin,
+    /// live output) with the whole host environment: for running a program
+    /// (a game, a server, a REPL) rather than building something.
+    pub console: bool,
 }
 
 impl Recipe {
@@ -658,6 +663,7 @@ fn recipe_of(
     let always = false;
     let target = "";
     let cas = -1;
+    let console = false;
     let params: Vec<(string, Vec<string>)> = Vec::new();
 
     // `use` first: it decides which other keys are allowed.
@@ -753,6 +759,11 @@ fn recipe_of(
             }
         } else if k == "always" {
             always = match bool_of(v, what) {
+                Result::Ok(x) => x,
+                Result::Err(e) => raise at(path, kl, e),
+            };
+        } else if k == "console" {
+            console = match bool_of(v, what) {
                 Result::Ok(x) => x,
                 Result::Err(e) => raise at(path, kl, e),
             };
@@ -859,6 +870,13 @@ fn recipe_of(
             outputs.push(default_output(uses, name, target));
         }
     }
+    if console && uses.len() > 0 {
+        raise at(
+            path,
+            line,
+            format("recipe `%s`: `console` is for commands (`run`), not `use`", name),
+        );
+    }
     if uses == "coil.test" {
         let paths = param_values(params, "paths");
         if paths.len() == 0 {
@@ -886,6 +904,7 @@ fn recipe_of(
         params,
         line,
         cas,
+        console,
     );
 }
 
