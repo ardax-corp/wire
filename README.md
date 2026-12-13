@@ -124,6 +124,7 @@ wire [RECIPE...] [flags]
       --plain            no progress line, even on a terminal
       --strict           one job at a time; fail a step that writes outside its out
   -w, --watch            build, then build again whenever a file changes
+      --poll             with --watch: check every 500 ms instead of asking the OS
       --init             write a wire.toml for the spool project here
       --completions SH   tab completion for bash, zsh or fish
       --names            the recipe names, one per line
@@ -200,9 +201,16 @@ that added, changed or removed a file outside its `out`.
 
 ### Watching
 
-`wire -w RECIPE` builds, then checks the project every 500 ms and builds
-again when a file other than a declared output changes (polling: Coil has
-no file-watch API yet).
+`wire -w RECIPE` builds, then builds again when a file other than a declared
+output changes. The operating system reports changes (the stdlib's
+`io::watch`: inotify on Linux, FSEvents on macOS, ReadDirectoryChangesW on
+Windows), so an idle watch costs nothing. A burst of changes, such as an
+editor's save, starts one build once 100 ms pass with no more. A file saved
+while a build runs starts the next build when it ends.
+
+`--poll` checks the project every 500 ms instead, for file systems that send
+no notifications (some network and container mounts). wire also polls,
+and says so, where the OS gives it no watcher.
 
 ## Building
 

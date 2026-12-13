@@ -243,6 +243,41 @@ else
 fi
 rm -rf "$tmp"
 
+# --watch while idle: the OS watcher (and --poll) see a save and rebuild.
+for mode in events poll; do
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/src"
+  echo one > "$tmp/src/a.txt"
+  cat > "$tmp/wire.toml" <<'TOML'
+[recipe.copy]
+in = ["src/*.txt"]
+out = ["build/a.txt"]
+shell = true
+run = "mkdir -p build && cp src/a.txt build/a.txt"
+TOML
+  flags=(--watch)
+  [[ "$mode" == poll ]] && flags+=(--poll)
+  (cd "$tmp" && exec "$wire" "${flags[@]}" copy > "$tmp/watch.log" 2>&1) &
+  watch_pid=$!
+  for _ in $(seq 1 40); do
+    grep -qF "watching for changes" "$tmp/watch.log" 2>/dev/null && break
+    sleep 0.25
+  done
+  echo two > "$tmp/src/a.txt"
+  for _ in $(seq 1 40); do
+    [[ "$(cat "$tmp/build/a.txt" 2>/dev/null)" == "two" ]] && break
+    sleep 0.25
+  done
+  kill -INT "$watch_pid" 2>/dev/null || true
+  wait "$watch_pid" 2>/dev/null || true
+  if [[ "$(cat "$tmp/build/a.txt" 2>/dev/null)" == "two" ]] && ! grep -qF "checking every 500 ms" "$tmp/watch.log"; then
+    echo "ok   --watch ($mode) rebuilds after a save"
+  else
+    echo "FAIL --watch ($mode) rebuilds after a save"; sed 's/^/    /' "$tmp/watch.log"; fail=1
+  fi
+  rm -rf "$tmp"
+done
+
 # coil.* steps, with the spool that has `spool flags`.
 spool_bin="${SPOOL:-spool}"
 tmp="$(mktemp -d)"

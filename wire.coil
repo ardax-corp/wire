@@ -52,6 +52,7 @@ use io::fs::remove_dir_all;
 use io::file::read_text;
 use io::file::write_text;
 use clock::sleep_ms;
+use io::watch::Watcher;
 use toml::Toml;
 use env::var;
 use conv::parse_int;
@@ -111,6 +112,7 @@ fn cli() -> Command {
             "One job at a time; a step that writes outside its `out` fails (for CI)",
         )
         .flag("watch", "w", "After building, build again whenever a file changes")
+        .flag("poll", "", "With --watch: look for changes every 500 ms instead of asking the OS")
         .flag("init", "", "Write a wire.toml for the spool project here (from coil.toml)")
         .option("completions", "", "SHELL", "Print a tab-completion script: bash, zsh or fish")
         .flag("names", "", "Print the recipe names, one per line (for scripts)")
@@ -307,8 +309,10 @@ fn run(Vec<string> argv) -> int {
     return watch(m, opts, path, dir, before);
 }
 
-/// `--watch`: after the build, poll the project every 500 ms and build
-/// again when a file other than an output changes. Ctrl+C ends it.
+/// `--watch`: after the build, wait for a file other than an output to
+/// change and build again. Ctrl+C ends it. The OS tells wire about changes
+/// (`io::watch`); with `--poll`, or where it has no watcher, wire looks at
+/// the tree every 500 ms instead.
 ///
 /// `before` is the tree as it was when the last build started. A file that
 /// changed while that build ran (a save during a long step) starts the next
@@ -321,6 +325,7 @@ fn watch(
     string dir,
     HashMap<string, string> before,
 ) -> int {
+    let watcher = open_watcher(dir, m.flag("poll"));
     let chained = false;
     while !stopping() {
         let outputs = declared_outputs(path, dir, opts);
@@ -334,7 +339,7 @@ fn watch(
             say("wire: watching for changes (Ctrl+C stops)");
             changed = Vec::new();
             while changed.len() == 0 && !stopping() {
-                sleep_ms(500);
+                watcher = wait_for_change(watcher);
                 changed = differences(after, snapshot(dir), outputs);
             }
             if stopping() {
@@ -345,7 +350,69 @@ fn watch(
         before = snapshot(dir);
         let _ = once(m, opts, path, dir);
     }
+    if let Option::Some(w) = watcher {
+        w.close();
+    }
     return 0;
+}
+
+/// A watcher on everything under `dir`, or none with `--poll` or when the
+/// OS gives none (then wire polls, and says so once).
+fn open_watcher(string dir, bool poll) -> Option<Watcher> {
+    if poll {
+        return Option::None;
+    }
+    let w = match Watcher::new() {
+        Result::Ok(w) => w,
+        Result::Err(e) => {
+            warn("wire: no file watcher here (" + e.show() + "); checking every 500 ms");
+            return Option::None;
+        },
+    };
+    if let Result::Err(e) = w.add(dir, true) {
+        warn("wire: cannot watch " + dir + " (" + e.show() + "); checking every 500 ms");
+        w.close();
+        return Option::None;
+    }
+    return Option::Some(w);
+}
+
+/// Waits until something may have changed: the watcher reports a change
+/// and then 100 ms pass with no more (an editor's save is often several),
+/// or 500 ms pass when polling. Wakes every second to see Ctrl+C. A watcher
+/// that fails is dropped, and wire polls from then on.
+fn wait_for_change(Option<Watcher> watcher) -> Option<Watcher> {
+    let w = match watcher {
+        Option::Some(w) => w,
+        Option::None => {
+            sleep_ms(500);
+            return Option::None;
+        },
+    };
+    while !stopping() {
+        let events = match w.next(1000) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                warn("wire: the file watcher failed (" + e.show() + "); checking every 500 ms");
+                w.close();
+                return Option::None;
+            },
+        };
+        if events.len() > 0 {
+            // Let the burst finish; what changed is read from the tree.
+            while !stopping() {
+                let more = match w.next(100) {
+                    Result::Ok(v) => v,
+                    Result::Err(_) => Vec::new(),
+                };
+                if more.len() == 0 {
+                    break;
+                }
+            }
+            return Option::Some(w);
+        }
+    }
+    return Option::Some(w);
 }
 
 /// Every recipe's declared outputs, or none when the wire.toml does not load.
@@ -564,7 +631,7 @@ fn init_file() -> int {
 
 /// `wire --completions SHELL`: flags, and recipe names from `wire --names`.
 fn completions(string shell) -> Result<string, string> {
-    let flags = "--profile --set --file --target --list --graph --dot --dry-run --why --rebuild --clean --jobs --keep-going --plain --strict --watch --init --completions --names --quiet --verbose --help --version";
+    let flags = "--profile --set --file --target --list --graph --dot --dry-run --why --rebuild --clean --jobs --keep-going --plain --strict --watch --poll --init --completions --names --quiet --verbose --help --version";
     if shell == "bash" {
         return "# wire completion for bash: eval \"$(wire --completions bash)\"\n_wire() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n  case \"$prev\" in\n    -f|--file) COMPREPLY=($(compgen -f -- \"$cur\")); return;;\n    --completions) COMPREPLY=($(compgen -W \"bash zsh fish\" -- \"$cur\")); return;;\n    -p|--profile|-s|--set|-t|--target|-j|--jobs) return;;\n  esac\n  if [[ \"$cur\" == -* ]]; then\n    COMPREPLY=($(compgen -W \"" +
                flags + "\" -- \"$cur\"))\n  else\n    COMPREPLY=($(compgen -W \"$(wire --names 2>/dev/null)\" -- \"$cur\"))\n  fi\n}\ncomplete -F _wire wire";
