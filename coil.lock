@@ -16,9 +16,9 @@ content_hash = '98490a14bfcd88e0c9cc8a45865c0f822f74329d'
 name = 'stdlib'
 git = 'https://github.com/ardax-corp/coil-stdlib.git'
 tag = ''
-ref = 'cff44bb0c41ef887bbc5b4d15974e0e9642a5042'
-rev = 'cff44bb0c41ef887bbc5b4d15974e0e9642a5042'
-content_hash = '4b2468a4da27746217cdecaa9b330b6696d0bd50'
+ref = '8098861dbb4eceee7c1e56541005f01f6987617e'
+rev = '8098861dbb4eceee7c1e56541005f01f6987617e'
+content_hash = '340f44fa2a1eaf2f2d5a483b21d631196781524b'
 
 [[package]]
 name = 'toml'

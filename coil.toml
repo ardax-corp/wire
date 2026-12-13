@@ -18,10 +18,14 @@ write = true
 env = true
 # wire runs the commands of its recipes with the built-in `process` module.
 exec = true
+# `--watch` asks the OS about changes (io::watch: inotify, FSEvents,
+# ReadDirectoryChangesW), which it reaches through extern "c" and the
+# system libraries.
+libc = true
 
 [dependencies]
 # There is no global stdlib: wire builds against this pin.
-stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "cff44bb0c41ef887bbc5b4d15974e0e9642a5042" }
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "8098861dbb4eceee7c1e56541005f01f6987617e" }
 # wire.toml is TOML.
 toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
 # Command-line parsing, colour, progress.
