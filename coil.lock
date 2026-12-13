@@ -16,8 +16,8 @@ content_hash = '98490a14bfcd88e0c9cc8a45865c0f822f74329d'
 name = 'stdlib'
 git = 'https://github.com/ardax-corp/coil-stdlib.git'
 tag = ''
-ref = '8098861dbb4eceee7c1e56541005f01f6987617e'
-rev = '8098861dbb4eceee7c1e56541005f01f6987617e'
+ref = 'd0729cc6566e05b4653a0d365d50c1991ad838c6'
+rev = 'd0729cc6566e05b4653a0d365d50c1991ad838c6'
 content_hash = '340f44fa2a1eaf2f2d5a483b21d631196781524b'
 
 [[package]]
