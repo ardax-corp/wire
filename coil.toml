@@ -25,7 +25,7 @@ libc = true
 
 [dependencies]
 # There is no global stdlib: wire builds against this pin.
-stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "d0729cc6566e05b4653a0d365d50c1991ad838c6" }
+stdlib = { git = "https://github.com/ardax-corp/coil-stdlib.git", rev = "5fd11a3c43116a521287c09b53bff6d82c05d368" }
 # wire.toml is TOML.
 toml = { git = "https://github.com/ardax-corp/coil-toml.git", rev = "ab540479e25b092e5b90ae66a174946e6c7836c4" }
 # Command-line parsing, colour, progress.
