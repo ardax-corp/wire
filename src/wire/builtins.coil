@@ -74,7 +74,12 @@ impl FlagCache {
     /// spool's flags for `purpose` (`build` or `test`), `target` and the
     /// build profile `profile` ("" for coil's default), asked once per run
     /// from the wire.toml directory.
-    pub fn get(Config cfg, string purpose, string target, string profile) -> Result<SpoolFlags, string> {
+    pub fn get(
+        Config cfg,
+        string purpose,
+        string target,
+        string profile,
+    ) -> Result<SpoolFlags, string> {
         let key = purpose + " " + target + " " + profile;
         let i = 0;
         while i < self.keys.len() {
