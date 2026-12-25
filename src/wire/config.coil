@@ -20,10 +20,10 @@ fn builtin_names() -> Vec<string> {
 
 fn builtin_keys(string name) -> Vec<string> {
     if name == "coil.exe" || name == "coil.obj" || name == "coil.lib" || name == "coil.ccoil" {
-        return ["entry", "opt", "flags", "roots"];
+        return ["entry", "profile", "opt", "flags", "roots"];
     }
     if name == "coil.test" {
-        return ["paths", "flags", "roots"];
+        return ["paths", "profile", "flags", "roots"];
     }
     if name == "copy" {
         return ["from", "to"];

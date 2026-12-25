@@ -600,16 +600,16 @@ fn init_file() -> int {
     lines.push("default = \"all\"");
     lines.push("");
     lines.push("[vars]");
-    lines.push("opt = \"2\"");
+    lines.push("build = \"release\"");
     lines.push("");
-    lines.push("[profile.release]");
-    lines.push("opt = \"3\"");
+    lines.push("[profile.dev]");
+    lines.push("build = \"dev\"");
     lines.push("");
     lines.push(format("[recipe.%s]", name));
     lines.push(format("description = \"%s\"", what));
     lines.push(format("use = \"%s\"", uses));
     lines.push(format("entry = \"%s\"", entry));
-    lines.push("opt = \"${opt}\"");
+    lines.push("profile = \"${build}\"");
     let needs = format("\"%s\"", name);
     if has_tests {
         lines.push("");

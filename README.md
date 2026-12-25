@@ -34,11 +34,11 @@ version = 1                 # schema version
 default = "app"             # what a bare `wire` builds
 
 [vars]                      # ${name} in any string; $$ is a literal $
-opt = "3"
+build = "release"
 out = "target"
 
 [profile.dev]               # wire -p dev: overrides [vars]
-opt = "0"
+build = "dev"
 
 [env]
 pass = ["PATH", "HOME"]     # the only host variables steps see
@@ -56,7 +56,7 @@ run = ["coil tools/gen.coil --allow-read --allow-write -- schema src/gen"]
 use   = "coil.exe"
 entry = "src/main.coil"
 needs = ["schemas"]
-opt   = "${opt}"
+profile = "${build}"        # coil's build profile (dev, release, size, or spool's [profile.NAME])
 out   = ["${out}/app"]
 
 [recipe.dist]               # a group: only needs
@@ -79,7 +79,7 @@ Keys of a recipe:
 | `console` | Run a program rather than build something: see [Console recipes](#console-recipes) |
 | `target` | Cross triple for `coil.*` steps |
 
-Built-ins take their own keys: `entry`, `opt`, `flags`, `roots` (`coil.*`),
+Built-ins take their own keys: `entry`, `profile`, `flags`, `roots` (`coil.*`),
 `paths` (`coil.test`), `from` / `to` (`copy`), `url` / `sha256` (`fetch`).
 Unknown keys are errors with the line they are on.
 
@@ -98,8 +98,15 @@ Unknown keys are errors with the line they are on.
 The `coil.*` steps compile with the flags spool gives coil for the project
 (`spool flags --json`: module roots, grants, packaging flags), so they build
 exactly as `spool build` would; wire asks `$SPOOL` (set by `spool wire`) or
-`spool` on `PATH`. `opt` adds `-O`, `flags` more coil flags, `roots` more
-module roots. With a `target` (or `wire --target TRIPLE`) they build for
+`spool` on `PATH`. `profile` picks coil's build profile: `dev`, `release`
+(coil's default for `coil package`), `size`, or a `[profile.NAME]` of the
+project's `coil.toml`, which spool expands to coil flags (`spool flags
+--profile NAME`). `flags` adds more coil flags, `roots` more module roots.
+(`opt` still passes a hidden `-O` level for CI and benchmark setups.)
+
+A `[profile.NAME]` in `wire.toml` is wire's own: it overrides `[vars]` for
+`wire -p NAME`. To switch coil's profile with it, put the name in a var, as
+the example above does (`profile = "${build}"`). With a `target` (or `wire --target TRIPLE`) they build for
 another OS or CPU into `target/TRIPLE/`. Their key covers spool's flags,
 the coil binary, `coil.toml`, `coil.lock` and every `.coil` file under the
 project's own module roots, since coil writes no dependency file.

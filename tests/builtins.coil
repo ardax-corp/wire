@@ -74,3 +74,19 @@ test("coil steps run coil with spool's flags") {
     let b = coil_argv(cfg, t, f);
     assert!(b[1] == "test" && b[b.len() - 1] == "/p/tests/a");
 }
+
+test("a coil step's profile comes from spool as coil flags") {
+    let cfg = config_of(
+        "[recipe.app]\nuse = \"coil.exe\"\nentry = \"src/main.coil\"\nprofile = \"bench\"\n[recipe.t]\nuse = \"coil.test\"\nprofile = \"release\"\n",
+    );
+    let f = flags_of(
+        "{\"coil\":\"/bin/coil\",\"root\":\"/p\",\"flags\":[\"--root\",\"/p/src\"],\"package\":[],\"profile\":\"bench\",\"profile_flags\":[\"--profile\",\"release\",\"--contracts\",\"all\"]}",
+    );
+    assert!(f.profile.len() == 4);
+    let app = cfg.find("app").unwrap_or(cfg.recipes[0]);
+    let a = coil_argv(cfg, app, f);
+    assert!(a[4] == "--profile" && a[5] == "release" && a[6] == "--contracts" && a[7] == "all");
+    // An older spool's JSON has no profile flags: none are added.
+    let old = flags_of("{\"coil\":\"/bin/coil\",\"root\":\"/p\",\"flags\":[],\"package\":[]}");
+    assert!(old.profile.len() == 0);
+}

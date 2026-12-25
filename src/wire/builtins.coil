@@ -42,6 +42,9 @@ class SpoolFlags {
     pub flags: Vec<string>,
     /// `coil package` flags on top of `flags` (for `--for build`).
     pub package: Vec<string>,
+    /// The step's build profile as coil flags (`profile_flags`, for a
+    /// `profile` key): a spool `[profile.NAME]` expanded.
+    pub profile: Vec<string>,
 }
 
 /// `spool flags` answers, by purpose and target, for one run of wire.
@@ -68,10 +71,16 @@ fn spool_program() -> string {
 }
 
 impl FlagCache {
-    /// spool's flags for `purpose` (`build` or `test`) and `target`, asked
-    /// once per run from the wire.toml directory.
-    pub fn get(Config cfg, string purpose, string target) -> Result<SpoolFlags, string> {
-        let key = purpose + " " + target;
+    /// spool's flags for `purpose` (`build` or `test`), `target` and the
+    /// build profile `profile` ("" for coil's default), asked once per run
+    /// from the wire.toml directory.
+    pub fn get(
+        Config cfg,
+        string purpose,
+        string target,
+        string profile,
+    ) -> Result<SpoolFlags, string> {
+        let key = purpose + " " + target + " " + profile;
         let i = 0;
         while i < self.keys.len() {
             if self.keys[i] == key {
@@ -87,6 +96,10 @@ impl FlagCache {
         if target.len() > 0 {
             c.arg("--target");
             c.arg(target);
+        }
+        if profile.len() > 0 {
+            c.arg("--profile");
+            c.arg(profile);
         }
         c.cwd(cfg.dir);
         c.stdin(Stdio::Null);
@@ -105,6 +118,9 @@ impl FlagCache {
             );
         }
         let f = parse_flags(out.stdout)?;
+        if profile.len() > 0 && f.profile.len() == 0 {
+            raise "`spool flags` ignored --profile (is spool older than wire? `spool self-update`)";
+        }
         self.keys.push(key);
         self.values.push(f);
         return f;
@@ -132,6 +148,7 @@ fn parse_flags(string text) -> Result<SpoolFlags, string> {
         field_string(obj, "root"),
         field_list(obj, "flags"),
         field_list(obj, "package"),
+        field_list(obj, "profile_flags"),
     );
 }
 
@@ -325,7 +342,7 @@ fn builtin_deps(Config cfg, Recipe r, StatMemo memo, FlagCache flags) -> Result<
     if !is_coil_step(r.uses) {
         return deps;
     }
-    let f = flags.get(cfg, purpose_of(r.uses), r.target)?;
+    let f = flags.get(cfg, purpose_of(r.uses), r.target, r.param_or("profile", ""))?;
     deps.push(new Dep("flags", "-", sha256_hex(to_bytes(f.raw))));
     if f.coil.len() > 0 && is_file(f.coil).unwrap_or(false) {
         deps.push(new Dep("tool", f.coil, memo.file_hash(f.coil)?));
@@ -457,6 +474,11 @@ fn coil_argv(Config cfg, Recipe r, SpoolFlags f) -> Vec<string> {
         argv.push(join(cfg.dir, extra_roots[i]));
         i = i + 1;
     }
+    i = 0;
+    while i < f.profile.len() {
+        argv.push(f.profile[i]);
+        i = i + 1;
+    }
     let opt = r.param_or("opt", "");
     if opt.len() > 0 && r.uses != "coil.test" {
         argv.push("-O");
@@ -493,7 +515,7 @@ fn coil_argv(Config cfg, Recipe r, SpoolFlags f) -> Vec<string> {
 }
 
 fn coil_step(Config cfg, Recipe r, FlagCache flags, bool live, bool verbose) -> StepResult {
-    let f = match flags.get(cfg, purpose_of(r.uses), r.target) {
+    let f = match flags.get(cfg, purpose_of(r.uses), r.target, r.param_or("profile", "")) {
         Result::Ok(f) => f,
         Result::Err(e) => {
             return new StepResult(e, "");
