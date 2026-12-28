@@ -1,5 +1,6 @@
 use tests::assert;
-use wire::run::{split_words, argv_of};
+use text::Joined;
+use wire::run::{split_words, argv_of, shell_argv};
 
 test("words split on whitespace") {
     let w = split_words("coil  build\tsrc/main.coil")?;
@@ -38,6 +39,13 @@ test("an unclosed quote is an error") {
 test("shell = true hands the whole line to the shell") {
     let a = argv_of("a | b", true)?;
     assert!(a.len() == 3 && a[2] == "a | b");
+}
+
+test("the system shell is sh, and cmd on Windows outside MSYS2 and Git Bash") {
+    assert!(shell_argv("a | b", false, "").join(" ") == "sh -c a | b");
+    assert!(shell_argv("a | b", true, "").join(" ") == "cmd /c a | b");
+    assert!(shell_argv("a | b", true, "UCRT64").join(" ") == "sh -c a | b");
+    assert!(shell_argv("a | b", true, "MINGW64").join(" ") == "sh -c a | b");
 }
 
 test("an empty command is an error") {

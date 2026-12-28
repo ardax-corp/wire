@@ -35,10 +35,11 @@ fn default_pass() -> Vec<string> {
         "APPDATA",
         "LOCALAPPDATA",
         "COIL_HOME",
+        "MSYSTEM",
     ];
 }
 
-/// Whether wire runs on Windows (commands go through `cmd /c` there).
+/// Whether wire runs on Windows.
 fn on_windows() -> bool {
     return match var("OS") {
         Result::Ok(v) => v == "Windows_NT",
@@ -115,14 +116,21 @@ fn split_words(string cmd) -> Result<Vec<string>, string> {
     return words;
 }
 
+/// The system shell given `cmd` as one line: `sh`, or `cmd` on Windows.
+/// `msystem` is `MSYSTEM`, which MSYS2 and Git Bash set: their Windows has
+/// `sh`, so a `wire.toml` written for Linux and macOS runs there too.
+fn shell_argv(string cmd, bool windows, string msystem) -> Vec<string> {
+    if windows && msystem.len() == 0 {
+        return ["cmd", "/c", cmd];
+    }
+    return ["sh", "-c", cmd];
+}
+
 /// The argv a command runs as: its words, or the system shell given the
 /// whole line when `shell` is set.
 fn argv_of(string cmd, bool shell) -> Result<Vec<string>, string> {
     if shell {
-        if on_windows() {
-            return ["cmd", "/c", cmd];
-        }
-        return ["sh", "-c", cmd];
+        return shell_argv(cmd, on_windows(), var("MSYSTEM").unwrap_or(""));
     }
     let words = split_words(cmd)?;
     if words.len() == 0 {

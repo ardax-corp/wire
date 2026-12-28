@@ -72,7 +72,7 @@ Keys of a recipe:
 | `in` | Input files and globs, relative to `wire.toml` |
 | `out` | Declared outputs |
 | `run` | Commands, in order |
-| `shell` | `true`: run each command through the system shell |
+| `shell` | `true`: run each command through the system shell: `sh -c`, or `cmd /c` on Windows (`sh -c` there too under MSYS2 and Git Bash, which set `MSYSTEM`) |
 | `use` | A built-in step: `coil.exe`, `coil.ccoil`, `coil.obj`, `coil.lib`, `coil.test`, `copy`, `fetch` |
 | `cwd`, `env` | Working directory and extra variables for this recipe |
 | `always` | Run every time; never cached |
