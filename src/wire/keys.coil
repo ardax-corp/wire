@@ -3,6 +3,7 @@
 // need that rebuilt to the same bytes changes nothing downstream), its own
 // definition, its environment and the programs it runs.
 use string::{format, to_bytes};
+use hash::Sha256;
 use text::{Searchable, Joined};
 use io::fs::{is_file, is_dir};
 use collections::map::HashMap;
@@ -18,7 +19,6 @@ use wire::run::argv_of;
 use wire::run::on_windows;
 use wire::paths::join;
 use wire::paths::is_absolute;
-use wire::sha256::sha256_hex;
 use wire::builtins::builtin_deps;
 use wire::builtins::FlagCache;
 
@@ -55,7 +55,7 @@ fn definition(Recipe r) -> string {
 }
 
 fn hash_text(string s) -> string {
-    return sha256_hex(to_bytes(s));
+    return Sha256::of(to_bytes(s)).hex();
 }
 
 /// Whether `r` is rebuilt every time it is asked for: `always = true`,

@@ -6,6 +6,7 @@
 use string::{format, to_bytes, from_bytes};
 use text::{Searchable, Joined, Text};
 use env::var;
+use hash::Sha256;
 use io::fs::{is_dir, is_file, exists, create_dir_all, copy, rename, remove_file};
 use process::{Command, Stdio};
 use io::sync::println;
@@ -14,6 +15,7 @@ use wire::config::Config;
 use wire::config::Recipe;
 use wire::cache::Dep;
 use wire::cache::StatMemo;
+use wire::cache::file_sha256;
 use wire::glob::expand_patterns;
 use wire::glob::files_of;
 use wire::paths::join;
@@ -27,8 +29,6 @@ use wire::run::clear_outputs;
 use wire::run::prepare_outputs;
 use wire::run::missing_outputs;
 use wire::run::on_windows;
-use wire::sha256::sha256_file;
-use wire::sha256::sha256_hex;
 
 /// What `spool flags --json` said about the project.
 class SpoolFlags {
@@ -343,7 +343,7 @@ fn builtin_deps(Config cfg, Recipe r, StatMemo memo, FlagCache flags) -> Result<
         return deps;
     }
     let f = flags.get(cfg, purpose_of(r.uses), r.target, r.param_or("profile", ""))?;
-    deps.push(new Dep("flags", "-", sha256_hex(to_bytes(f.raw))));
+    deps.push(new Dep("flags", "-", Sha256::of(to_bytes(f.raw)).hex()));
     if f.coil.len() > 0 && is_file(f.coil).unwrap_or(false) {
         deps.push(new Dep("tool", f.coil, memo.file_hash(f.coil)?));
     }
@@ -610,7 +610,7 @@ fn fetch_step(Config cfg, Recipe r) -> StepResult {
             res.stderr.trim_end(),
         );
     }
-    let got = match sha256_file(part) {
+    let got = match file_sha256(part) {
         Result::Ok(h) => h,
         Result::Err(e) => {
             return new StepResult(e, "");
