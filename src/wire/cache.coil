@@ -18,14 +18,20 @@ use io::fs::exists;
 use io::file::read_text;
 use io::file::write_text;
 use clock::wall_nanos;
+use hash::Sha256;
 use conv::parse_int;
 use collections::sort;
 use collections::map::HashMap;
-use wire::sha256::sha256_file;
-use wire::sha256::sha256_hex;
-use wire::paths::join;
-use wire::paths::parent;
+use wire::paths::{join, parent};
 use string::to_bytes;
+
+/// The SHA-256 of the file at `path`, as 64 lower-case hex digits.
+fn file_sha256(string path) -> Result<string, string> {
+    return match Sha256::of_file(path) {
+        Result::Ok(h) => h.hex(),
+        Result::Err(e) => raise "cannot read " + path + ": " + e.show(),
+    };
+}
 
 /// One remembered file hash.
 class StatEntry {
@@ -57,7 +63,7 @@ impl StatMemo {
             }
         }
         let now = now_secs();
-        let h = sha256_file(path)?;
+        let h = file_sha256(path)?;
         let _ = self.entries.insert(path, new StatEntry(h, m.size, m.modified_unix, now));
         self.hashed = self.hashed + 1;
         self.dirty = true;
@@ -194,7 +200,7 @@ fn key_of(string version, Vec<Dep> deps) -> string {
         lines.push(dep_line(deps[i]));
         i = i + 1;
     }
-    return sha256_hex(to_bytes(lines.join("\n")));
+    return Sha256::of(to_bytes(lines.join("\n"))).hex();
 }
 
 /// Every recipe's last successful build, by name.

@@ -2,7 +2,8 @@ use tests::assert;
 use io::fs::remove_dir_all;
 use io::fs::create_dir_all;
 use io::file::write_text;
-use wire::cache::{Dep, Entry, fields, changes, key_of, load_state, save_state, load_memo, save_memo, State, StatMemo};
+use text::Searchable;
+use wire::cache::{Dep, Entry, fields, changes, key_of, load_state, save_state, load_memo, save_memo, State, StatMemo, file_sha256};
 
 fn dep(string kind, string name, string hash) -> Dep {
     return new Dep(kind, name, hash);
@@ -21,6 +22,18 @@ test("fields keep the rest of the line in the last one") {
     assert!(f[0] == "abc" && f[3] == "3");
     assert!(f[4] == "a path with spaces");
     assert!(fields("x", 3).len() == 1);
+}
+
+test("the hash of a file, and of one that is not there") {
+    let b = base("sha256");
+    write_text(b + "/a.txt", "abc")?;
+    assert!(
+        file_sha256(b + "/a.txt")? ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    assert!(
+        (file_sha256(b + "/gone.txt").err() ?? "").starts_with("cannot read " + b + "/gone.txt: "),
+    );
 }
 
 test("changes name what differs") {
